@@ -15,7 +15,7 @@ from prepare import (
     set_seed,
 )
 
-MODEL_NAME = "AutonLab/MOMENT-1-small"
+MODEL_NAME = "AutonLab/MOMENT-1-base"
 BATCH_SIZE = 32
 HEAD_DROPOUT = 0.0
 FREEZE_ENCODER = True
