@@ -1,0 +1,14 @@
+[project]
+name = "time-model-finetune"
+version = "0.1.0"
+description = "Fine-tune MOMENT on fcao.csv to forecast free calcium oxide"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+    "torch==2.2.2",
+    "transformers==4.33.3",
+    "momentfm",
+    "pandas",
+    "numpy",
+    "scikit-learn",
+    "matplotlib",
+]
