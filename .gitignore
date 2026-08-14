@@ -3,4 +3,5 @@ __pycache__/
 checkpoints/
 results/
 run.log
+smoke.log
 results.tsv
