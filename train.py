@@ -151,7 +151,7 @@ def main():
             for alpha in RIDGE_ALPHAS:
                 ridge = Ridge(alpha=alpha).fit(X_tr, y_tr[:, h])
                 p = ridge.predict(X_va)
-                mse = float(np.mean((y_va_out[:, h] - (p * s_va[:, h] + m_va[:, h])) ** 2))
+                mse = float(np.mean((y_va_out[:, h] - (p * s_va[:, 0] + m_va[:, 0])) ** 2))
                 num_steps += 1
                 if mse < best_mse:
                     best_mse, best_fit = mse, ridge
