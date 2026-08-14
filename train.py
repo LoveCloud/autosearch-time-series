@@ -21,7 +21,7 @@ HEAD_DROPOUT = 0.0
 FREEZE_ENCODER = True
 FREEZE_EMBEDDER = True
 RIDGE_ALPHAS = [0.1, 1.0, 10.0, 100.0, 1000.0, 1e4, 1e5]
-NUM_SEGMENTS = 8
+SEGMENT_CHOICES = [4, 8, 12, 16]
 SEED = 42
 
 
@@ -119,9 +119,9 @@ def main():
     n_patches = tr_emb.shape[2]
     d_model = tr_emb.shape[3]
 
-    def features(emb):
+    def features(emb, num_segments):
         e = emb[:, target_idx]
-        e = e.reshape(len(e), NUM_SEGMENTS, n_patches // NUM_SEGMENTS, d_model)
+        e = e.reshape(len(e), num_segments, n_patches // num_segments, d_model)
         return e.mean(dim=2).reshape(len(e), -1).numpy()
 
     def target_norm(pair, mean, stdev):
@@ -130,40 +130,52 @@ def main():
         s = stdev[:, target_idx, :]
         return ((y - m) / s).numpy()
 
-    X_tr, y_tr = features(tr_emb), target_norm(data["train"], tr_mean, tr_std)
-    X_va, y_va = features(va_emb), target_norm(data["val"], va_mean, va_std)
+    y_tr = target_norm(data["train"], tr_mean, tr_std)
+    y_va_out = data["val"][1][:, target_idx, :].numpy()
+    m_va = va_mean[:, target_idx, :].numpy()
+    s_va = va_std[:, target_idx, :].numpy()
 
     train_start = time.time()
     horizon = y_tr.shape[1]
-    preds_va = np.zeros_like(y_va)
-    w_rows = np.zeros((horizon, X_tr.shape[1]))
-    b_rows = np.zeros(horizon)
-    chosen = []
-    for h in range(horizon):
-        best_mse, best_fit, best_alpha = float("inf"), None, None
-        for alpha in RIDGE_ALPHAS:
-            ridge = Ridge(alpha=alpha).fit(X_tr, y_tr[:, h])
-            p = ridge.predict(X_va)
-            mse = float(np.mean((y_va[:, h] - p) ** 2))
-            if mse < best_mse:
-                best_mse, best_fit, best_alpha = mse, ridge, alpha
-        preds_va[:, h] = best_fit.predict(X_va)
-        w_rows[h] = best_fit.coef_
-        b_rows[h] = best_fit.intercept_
-        chosen.append(best_alpha)
-    best_val_r2 = regression_metrics(y_va, preds_va)["R2"]
-    num_steps = horizon * len(RIDGE_ALPHAS)
+    best_val_r2 = float("-inf")
+    best_w_rows = best_b_rows = best_segments = None
+    num_steps = 0
+    for num_segments in SEGMENT_CHOICES:
+        X_tr = features(tr_emb, num_segments)
+        X_va = features(va_emb, num_segments)
+        preds_va = np.zeros((len(X_va), horizon))
+        w_rows = np.zeros((horizon, X_tr.shape[1]))
+        b_rows = np.zeros(horizon)
+        for h in range(horizon):
+            best_mse, best_fit = float("inf"), None
+            for alpha in RIDGE_ALPHAS:
+                ridge = Ridge(alpha=alpha).fit(X_tr, y_tr[:, h])
+                p = ridge.predict(X_va)
+                mse = float(np.mean((y_va_out[:, h] - (p * s_va[:, h] + m_va[:, h])) ** 2))
+                num_steps += 1
+                if mse < best_mse:
+                    best_mse, best_fit = mse, ridge
+            preds_va[:, h] = best_fit.predict(X_va)
+            w_rows[h] = best_fit.coef_
+            b_rows[h] = best_fit.intercept_
+        preds_va_out = preds_va * s_va + m_va
+        r2 = regression_metrics(y_va_out, preds_va_out)["R2"]
+        print(f"segments={num_segments} quick val_r2={r2:.4f}", flush=True)
+        if r2 > best_val_r2:
+            best_val_r2, best_w_rows, best_b_rows, best_segments = (
+                r2, w_rows, b_rows, num_segments,
+            )
     training_seconds = time.time() - train_start
-    print(f"per-horizon alphas: {chosen}", flush=True)
-    print(f"quick val_r2={best_val_r2:.4f}", flush=True)
+    print(f"best segments={best_segments} quick val_r2={best_val_r2:.4f}", flush=True)
 
-    w_pool = torch.from_numpy(w_rows).float()
-    b = torch.from_numpy(b_rows).float()
-    w_seg = w_pool.reshape(horizon, NUM_SEGMENTS, d_model)
+    n_patches_per_seg = n_patches // best_segments
+    w_pool = torch.from_numpy(best_w_rows).float()
+    b = torch.from_numpy(best_b_rows).float()
+    w_seg = w_pool.reshape(horizon, best_segments, d_model)
     w_flat = (
-        w_seg.repeat_interleave(n_patches // NUM_SEGMENTS, dim=1)
+        w_seg.repeat_interleave(n_patches_per_seg, dim=1)
         .reshape(horizon, -1)
-        / (n_patches // NUM_SEGMENTS)
+        / n_patches_per_seg
     )
     with torch.no_grad():
         model.head.linear.weight.copy_(w_flat)
