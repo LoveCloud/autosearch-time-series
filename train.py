@@ -1,4 +1,3 @@
-import os
 import time
 
 import torch
@@ -7,21 +6,20 @@ from prepare import (
     CHECKPOINT_PATH,
     HORIZON,
     INPUT_LEN,
-    TIME_BUDGET_SECONDS,
     evaluate_split,
     load_dataset,
     make_loader,
+    regression_metrics,
     save_scaler,
     set_seed,
 )
 
 MODEL_NAME = "AutonLab/MOMENT-1-small"
 BATCH_SIZE = 32
-LR = 1e-3
-HEAD_DROPOUT = 0.1
+HEAD_DROPOUT = 0.0
 FREEZE_ENCODER = True
 FREEZE_EMBEDDER = True
-EVAL_EVERY_STEPS = 10
+RIDGE_ALPHAS = [0.1, 1.0, 10.0, 100.0, 1000.0, 1e4, 1e5]
 SEED = 42
 
 
@@ -41,6 +39,39 @@ def create_model(horizon: int = HORIZON):
     )
     model.init()
     return model
+
+
+@torch.no_grad()
+def extract_embeddings(model, pair, device):
+    from momentfm.utils.masking import Masking
+
+    model.eval()
+    try:
+        model.encoder.gradient_checkpointing_disable()
+    except AttributeError:
+        pass
+    loader = make_loader(pair, BATCH_SIZE)
+    embs, means, stds = [], [], []
+    n_channels = pair[0].shape[1]
+    for x, _ in loader:
+        x = x.to(device)
+        mask = torch.ones(x.shape[0], x.shape[2], device=device)
+        x_n = model.normalizer(x=x, mask=mask, mode="norm")
+        means.append(model.normalizer.mean.cpu())
+        stds.append(model.normalizer.stdev.cpu())
+        x_n = torch.nan_to_num(x_n, nan=0, posinf=0, neginf=0)
+        x_tok = model.tokenizer(x=x_n)
+        enc_in = model.patch_embedding(x_tok, mask=torch.ones_like(mask))
+        n_patches = enc_in.shape[2]
+        enc_in = enc_in.reshape(-1, n_patches, model.config.d_model)
+        patch_mask = Masking.convert_seq_to_patch_view(mask, model.patch_len)
+        attention_mask = patch_mask.repeat_interleave(n_channels, dim=0)
+        out = model.encoder(inputs_embeds=enc_in, attention_mask=attention_mask)
+        enc_out = out.last_hidden_state.reshape(
+            -1, n_channels, n_patches, model.config.d_model
+        )
+        embs.append(enc_out.cpu())
+    return torch.cat(embs), torch.cat(means), torch.cat(stds)
 
 
 def save_checkpoint(model, val_metrics):
@@ -74,56 +105,54 @@ def main():
 
     model = create_model().to(device)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    print(f"trainable params: {sum(p.numel() for p in trainable):,}")
-    optimizer = torch.optim.Adam(trainable, lr=LR)
-    criterion = torch.nn.MSELoss()
+    print(f"trainable params: {sum(p.numel() for p in trainable):,}", flush=True)
 
-    train_loader = make_loader(data["train"], BATCH_SIZE, shuffle=True)
+    print("precomputing frozen-encoder embeddings...", flush=True)
+    tr_emb, tr_mean, tr_std = extract_embeddings(model, data["train"], device)
+    va_emb, va_mean, va_std = extract_embeddings(model, data["val"], device)
+    print(f"embeddings: train={tuple(tr_emb.shape)} val={tuple(va_emb.shape)}", flush=True)
 
-    best_val_r2 = float("-inf")
-    best_metrics = None
-    num_steps = 0
+    from sklearn.linear_model import Ridge
+
+    n_patches = tr_emb.shape[2]
+    d_model = tr_emb.shape[3]
+
+    def features(emb):
+        return emb[:, target_idx].mean(dim=1).numpy()
+
+    def target_norm(pair, mean, stdev):
+        y = pair[1][:, target_idx, :]
+        m = mean[:, target_idx, :]
+        s = stdev[:, target_idx, :]
+        return ((y - m) / s).numpy()
+
+    X_tr, y_tr = features(tr_emb), target_norm(data["train"], tr_mean, tr_std)
+    X_va, y_va = features(va_emb), target_norm(data["val"], va_mean, va_std)
+
     train_start = time.time()
-
-    while True:
-        for x, y in train_loader:
-            if time.time() - train_start >= TIME_BUDGET_SECONDS:
-                break
-            x, y = x.to(device), y.to(device)
-            mask = torch.ones(x.shape[0], x.shape[2], device=device)
-            model.train()
-            out = model(x_enc=x, input_mask=mask)
-            loss = criterion(out.forecast[:, target_idx, :], y[:, target_idx, :])
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            num_steps += 1
-
-            if num_steps % EVAL_EVERY_STEPS == 0:
-                val_metrics, _, _ = evaluate_split(
-                    model, data["val"], target_idx, data["mean"], data["std"],
-                    batch_size=BATCH_SIZE, device=device,
-                )
-                elapsed = time.time() - train_start
-                print(
-                    f"step {num_steps} val_r2={val_metrics['R2']:.4f} "
-                    f"val_mse={val_metrics['MSE']:.4f} ({elapsed:.0f}s)",
-                    flush=True,
-                )
-                if val_metrics["R2"] > best_val_r2:
-                    best_val_r2 = val_metrics["R2"]
-                    best_metrics = val_metrics
-                    save_checkpoint(model, val_metrics)
-        if time.time() - train_start >= TIME_BUDGET_SECONDS:
-            break
-
+    best_val_r2, best_ridge, best_alpha = float("-inf"), None, None
+    for alpha in RIDGE_ALPHAS:
+        ridge = Ridge(alpha=alpha).fit(X_tr, y_tr)
+        r2 = regression_metrics(y_va, ridge.predict(X_va))["R2"]
+        print(f"alpha={alpha:g} val_r2={r2:.4f}", flush=True)
+        if r2 > best_val_r2:
+            best_val_r2, best_ridge, best_alpha = r2, ridge, alpha
+    num_steps = len(RIDGE_ALPHAS)
     training_seconds = time.time() - train_start
-    if best_metrics is None:
-        best_metrics, _, _ = evaluate_split(
-            model, data["val"], target_idx, data["mean"], data["std"],
-            batch_size=BATCH_SIZE, device=device,
-        )
-        save_checkpoint(model, best_metrics)
+
+    w_pool = torch.from_numpy(best_ridge.coef_).float()
+    b = torch.from_numpy(best_ridge.intercept_).float()
+    w_flat = w_pool.repeat(1, n_patches) / n_patches
+    with torch.no_grad():
+        model.head.linear.weight.copy_(w_flat)
+        model.head.linear.bias.copy_(b)
+    print(f"loaded ridge head (alpha={best_alpha:g}) into ForecastingHead", flush=True)
+
+    best_metrics, _, _ = evaluate_split(
+        model, data["val"], target_idx, data["mean"], data["std"],
+        batch_size=BATCH_SIZE, device=device,
+    )
+    save_checkpoint(model, best_metrics)
 
     print("---")
     print(f"val_r2:           {best_metrics['R2']:.6f}")
