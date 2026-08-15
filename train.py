@@ -144,7 +144,9 @@ def main():
     fold_bounds = []
     for ftr, fva in data["folds"]:
         fold_bounds.append((len(ftr[0]), len(ftr[0]) + len(fva[0])))
-    print(f"fold val blocks: {fold_bounds}", flush=True)
+    fw = np.array(data["fold_weights"], dtype=float)
+    fw = fw / fw.sum()
+    print(f"fold val blocks: {fold_bounds} fold_weights={['%.2f' % w for w in fw]}", flush=True)
 
     y_all = data["pre"][1][:, target_idx, :].double().numpy()
     m_all = rmean[:, target_idx, :].double().numpy()
@@ -221,10 +223,10 @@ def main():
                 p = results[(num_segments, alpha)][f]
                 p_out = (p * s_all[va_idx] + m_all[va_idx]) * t_std + t_mean
                 y_out = y_all[va_idx] * t_std + t_mean
-                mse_h[ai] += np.mean((y_out - p_out) ** 2, axis=0) / len(fold_bounds)
+                mse_h[ai] += fw[f] * np.mean((y_out - p_out) ** 2, axis=0)
         alpha_per_h = [RIDGE_ALPHAS[i] for i in np.argmin(mse_h, axis=0)]
         fold_r2, fold_m = score_segment(num_segments, alpha_per_h)
-        mean_r2 = float(np.mean(fold_r2))
+        mean_r2 = float(np.sum(fw * np.array(fold_r2)))
         print(
             f"segments={num_segments} per-h alpha fold_r2={['%.4f' % r for r in fold_r2]} "
             f"mean={mean_r2:.4f}",

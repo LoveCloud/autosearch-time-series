@@ -107,6 +107,16 @@ def standardize(train, val, test):
     return norm(train), norm(val), norm(test), mean.numpy(), std.numpy()
 
 
+def fold_weights_by_volatility(folds_raw, target_idx: int):
+    vols = []
+    for _, fva in folds_raw:
+        y = fva[1][:, target_idx, :].numpy()
+        vols.append(float(y.std()))
+    w = 1.0 / np.maximum(np.array(vols), 1e-6)
+    w = w * len(w) / w.sum()
+    return w.tolist()
+
+
 def load_dataset(csv_path: str = CSV_PATH):
     times, values, feature_cols, target_idx = load_series(csv_path)
     train, val, test, split_info = split_windows(values)
@@ -118,6 +128,7 @@ def load_dataset(csv_path: str = CSV_PATH):
     )
     folds = [(scale(ftr), scale(fva)) for ftr, fva in folds_raw]
     pre = scale(pre_raw)
+    fold_weights = fold_weights_by_volatility(folds_raw, target_idx)
     return {
         "times": times,
         "values": values,
@@ -127,6 +138,7 @@ def load_dataset(csv_path: str = CSV_PATH):
         "val": val,
         "test": test,
         "folds": folds,
+        "fold_weights": fold_weights,
         "pre": pre,
         "mean": mean,
         "std": std,
