@@ -8,6 +8,7 @@ from prepare import (
     CHECKPOINT_PATH,
     HORIZON,
     INPUT_LEN,
+    TIME_BUDGET_SECONDS,
     evaluate_split,
     load_dataset,
     make_loader,
@@ -16,14 +17,18 @@ from prepare import (
     set_seed,
 )
 
-MODEL_NAME = "AutonLab/MOMENT-1-base"
+MODEL_NAME = "AutonLab/MOMENT-1-small"
 BATCH_SIZE = 32
 HEAD_DROPOUT = 0.0
-FREEZE_ENCODER = True
-FREEZE_EMBEDDER = True
 RIDGE_ALPHAS = list(np.logspace(0, 7, 15))
 SEGMENT_CHOICES = [1, 4, 8]
+FT_BATCH_SIZE = 16
+FT_LR = 1e-5
+FT_UNFREEZE_BLOCKS = 2
+FT_EVAL_EVERY = 20
 SEED = 42
+
+FINETUNED_ENCODER_PATH = os.path.join("checkpoints", "encoder_ft.pt")
 
 
 class CrossChannelHead(torch.nn.Module):
@@ -46,17 +51,24 @@ def create_model(horizon: int = HORIZON):
             "task_name": "forecasting",
             "forecast_horizon": horizon,
             "head_dropout": HEAD_DROPOUT,
-            "freeze_encoder": FREEZE_ENCODER,
-            "freeze_embedder": FREEZE_EMBEDDER,
+            "freeze_encoder": True,
+            "freeze_embedder": True,
             "freeze_head": False,
         },
     )
     model.init()
+    if os.path.exists(FINETUNED_ENCODER_PATH):
+        state = torch.load(FINETUNED_ENCODER_PATH, map_location="cpu")
+        model.encoder.load_state_dict(state)
+        model.head = CrossChannelHead(
+            state["_head_in_features"], horizon, state["_n_channels"]
+        )
+        print(f"loaded fine-tuned encoder from {FINETUNED_ENCODER_PATH}", flush=True)
     return model
 
 
 @torch.no_grad()
-def extract_embeddings(model, pair, device):
+def extract_embeddings(model, pair, device, batch_size=BATCH_SIZE):
     from momentfm.utils.masking import Masking
 
     model.eval()
@@ -64,7 +76,7 @@ def extract_embeddings(model, pair, device):
         model.encoder.gradient_checkpointing_disable()
     except AttributeError:
         pass
-    loader = make_loader(pair, BATCH_SIZE)
+    loader = make_loader(pair, batch_size)
     embs, means, stds = [], [], []
     n_channels = pair[0].shape[1]
     for x, _ in loader:
@@ -88,10 +100,10 @@ def extract_embeddings(model, pair, device):
     return torch.cat(embs), torch.cat(means), torch.cat(stds)
 
 
-def get_embeddings(model, data, device):
+def get_embeddings(model, data, device, use_cache=True):
     os.makedirs("checkpoints", exist_ok=True)
     cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}.npz")
-    if os.path.exists(cache):
+    if use_cache and os.path.exists(cache):
         z = np.load(cache)
         to_t = lambda k: torch.from_numpy(z[k])
         print(f"loaded cached embeddings from {cache}", flush=True)
@@ -102,11 +114,12 @@ def get_embeddings(model, data, device):
     print("precomputing frozen-encoder embeddings...", flush=True)
     tr = extract_embeddings(model, data["train"], device)
     va = extract_embeddings(model, data["val"], device)
-    np.savez(
-        cache,
-        tr_emb=tr[0].numpy(), tr_mean=tr[1].numpy(), tr_std=tr[2].numpy(),
-        va_emb=va[0].numpy(), va_mean=va[1].numpy(), va_std=va[2].numpy(),
-    )
+    if use_cache:
+        np.savez(
+            cache,
+            tr_emb=tr[0].numpy(), tr_mean=tr[1].numpy(), tr_std=tr[2].numpy(),
+            va_emb=va[0].numpy(), va_mean=va[1].numpy(), va_std=va[2].numpy(),
+        )
     return tr, va
 
 
@@ -124,60 +137,24 @@ def save_checkpoint(model, val_metrics):
     )
 
 
-def seg_pool_features(emb, num_segments, n_patches, d_model):
-    n, c = emb.shape[0], emb.shape[1]
-    e = emb.reshape(n, c, num_segments, n_patches // num_segments, d_model)
-    return e.mean(dim=3).reshape(n, -1).double().numpy()
+def fit_ridge_heads(tr_emb, tr_mean, tr_std, va_emb, va_mean, va_std,
+                    y_tr_raw, y_va_raw, target_idx, n_patches, d_model):
+    def seg_pool(emb, num_segments):
+        n, c = emb.shape[0], emb.shape[1]
+        e = emb.reshape(n, c, num_segments, n_patches // num_segments, d_model)
+        return e.mean(dim=3).reshape(n, -1).double().numpy()
 
-
-def main():
-    t_start = time.time()
-    set_seed(SEED)
-    device = torch.device("cpu")
-
-    data = load_dataset()
-    target_idx = data["target_idx"]
-    print(
-        f"device: {device} channels={len(data['feature_cols'])} target_idx={target_idx} "
-        f"train={len(data['train'][0])} val={len(data['val'][0])} test={len(data['test'][0])}"
-    )
-    save_scaler(
-        data["mean"], data["std"], data["feature_cols"], target_idx, data["split_info"]
-    )
-
-    model = create_model().to(device)
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    print(f"trainable params: {sum(p.numel() for p in trainable):,}", flush=True)
-
-    (tr_emb, tr_mean, tr_std), (va_emb, va_mean, va_std) = get_embeddings(
-        model, data, device
-    )
-    print(f"embeddings: train={tuple(tr_emb.shape)} val={tuple(va_emb.shape)}", flush=True)
-
-    n_channels = tr_emb.shape[1]
-    n_patches = tr_emb.shape[2]
-    d_model = tr_emb.shape[3]
-
-    def target_norm(pair, mean, stdev):
-        y = pair[1][:, target_idx, :]
-        m = mean[:, target_idx, :]
-        s = stdev[:, target_idx, :]
-        return ((y - m) / s).double().numpy()
-
-    y_tr = target_norm(data["train"], tr_mean, tr_std)
-    y_va_out = data["val"][1][:, target_idx, :].double().numpy()
+    y_tr = ((y_tr_raw[:, target_idx, :] - tr_mean[:, target_idx, :])
+            / tr_std[:, target_idx, :]).double().numpy()
+    y_va_out = y_va_raw[:, target_idx, :].double().numpy()
     m_va = va_mean[:, target_idx, :].double().numpy()
     s_va = va_std[:, target_idx, :].double().numpy()
 
-    train_start = time.time()
     horizon = y_tr.shape[1]
-    best_val_r2 = float("-inf")
-    best = None
-    num_steps = 0
+    best_val_r2, best = float("-inf"), None
     for num_segments in SEGMENT_CHOICES:
-        X_tr = seg_pool_features(tr_emb, num_segments, n_patches, d_model)
-        X_va = seg_pool_features(va_emb, num_segments, n_patches, d_model)
-        n_feat = X_tr.shape[1]
+        X_tr = seg_pool(tr_emb, num_segments)
+        X_va = seg_pool(va_emb, num_segments)
         xm = X_tr.mean(axis=0, keepdims=True)
         ym = y_tr.mean(axis=0, keepdims=True)
         Xc = X_tr - xm
@@ -195,34 +172,142 @@ def main():
                 p = Kv @ a + ym[0, h]
                 p_out = p * s_va[:, 0] + m_va[:, 0]
                 mse = float(np.mean((y_va_out[:, h] - p_out) ** 2))
-                num_steps += 1
                 if mse < best_mse:
                     best_mse, best_a = mse, a
             preds_va[:, h] = best_a @ Kv.T + ym[0, h]
             coefs[h] = best_a
         preds_va_out = preds_va * s_va + m_va
         r2 = regression_metrics(y_va_out, preds_va_out)["R2"]
-        print(f"segments={num_segments} ({n_feat} feats) quick val_r2={r2:.4f}", flush=True)
+        print(f"segments={num_segments} quick val_r2={r2:.4f}", flush=True)
         if r2 > best_val_r2:
             W = (Xc.T @ coefs.T).T
             b = ym.flatten() - (xm @ W.T).flatten()
             best_val_r2 = r2
             best = (W, b, num_segments)
-    training_seconds = time.time() - train_start
-    print(f"quick val_r2={best_val_r2:.4f}", flush=True)
+    return best_val_r2, best
 
+
+def load_ridge_head(model, best, n_channels, n_patches, d_model, horizon, device):
     W, b, num_segments = best
     k = n_patches // num_segments
     w_seg = torch.from_numpy(W).float().reshape(horizon, n_channels, num_segments, d_model)
-    w_flat = (
-        w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
-    )
+    w_flat = w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
     in_features = n_channels * n_patches * d_model
-    model.head = CrossChannelHead(in_features, horizon, n_channels).to(device)
+    if not isinstance(model.head, CrossChannelHead):
+        model.head = CrossChannelHead(in_features, horizon, n_channels).to(device)
     with torch.no_grad():
         model.head.linear.weight.copy_(w_flat)
         model.head.linear.bias.copy_(torch.from_numpy(b).float())
-    print(f"loaded cross-channel ridge head (segments={num_segments})", flush=True)
+    return num_segments
+
+
+@torch.no_grad()
+def quick_full_val_r2(model, val_pair, target_idx, mean, std, device):
+    metrics, _, _ = evaluate_split(
+        model, val_pair, target_idx, mean, std, batch_size=BATCH_SIZE, device=device
+    )
+    return metrics["R2"]
+
+
+def main():
+    t_start = time.time()
+    set_seed(SEED)
+    device = torch.device("cpu")
+    if os.path.exists(FINETUNED_ENCODER_PATH):
+        os.remove(FINETUNED_ENCODER_PATH)
+
+    data = load_dataset()
+    target_idx = data["target_idx"]
+    print(
+        f"device: {device} channels={len(data['feature_cols'])} target_idx={target_idx} "
+        f"train={len(data['train'][0])} val={len(data['val'][0])} test={len(data['test'][0])}"
+    )
+    save_scaler(
+        data["mean"], data["std"], data["feature_cols"], target_idx, data["split_info"]
+    )
+
+    model = create_model().to(device)
+
+    (tr_emb, tr_mean, tr_std), (va_emb, va_mean, va_std) = get_embeddings(
+        model, data, device
+    )
+    n_channels = tr_emb.shape[1]
+    n_patches = tr_emb.shape[2]
+    d_model = tr_emb.shape[3]
+    horizon = data["train"][1].shape[2]
+
+    print("fitting warm-start ridge head on pretrained embeddings...", flush=True)
+    r2_warm, best = fit_ridge_heads(
+        tr_emb, tr_mean, tr_std, va_emb, va_mean, va_std,
+        data["train"][1], data["val"][1], target_idx, n_patches, d_model,
+    )
+    load_ridge_head(model, best, n_channels, n_patches, d_model, horizon, device)
+    print(f"warm-start head val_r2={r2_warm:.4f}", flush=True)
+
+    for p in model.parameters():
+        p.requires_grad = False
+    for blk in model.encoder.block[-FT_UNFREEZE_BLOCKS:]:
+        for p in blk.parameters():
+            p.requires_grad = True
+    for p in model.head.parameters():
+        p.requires_grad = True
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    print(f"fine-tune trainable params: {sum(p.numel() for p in trainable):,}", flush=True)
+
+    optimizer = torch.optim.Adam(trainable, lr=FT_LR)
+    criterion = torch.nn.MSELoss()
+    train_loader = make_loader(data["train"], FT_BATCH_SIZE, shuffle=True)
+
+    best_ft_r2 = quick_full_val_r2(
+        model, data["val"], target_idx, data["mean"], data["std"], device
+    )
+    print(f"pre-finetune full val_r2={best_ft_r2:.4f}", flush=True)
+    best_state = {k: v.clone() for k, v in model.state_dict().items()}
+    num_steps = 0
+    train_start = time.time()
+    while time.time() - train_start < TIME_BUDGET_SECONDS:
+        for x, y in train_loader:
+            if time.time() - train_start >= TIME_BUDGET_SECONDS:
+                break
+            x, y = x.to(device), y.to(device)
+            mask = torch.ones(x.shape[0], x.shape[2], device=device)
+            model.train()
+            out = model(x_enc=x, input_mask=mask)
+            loss = criterion(out.forecast[:, target_idx, :], y[:, target_idx, :])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            num_steps += 1
+            if num_steps % FT_EVAL_EVERY == 0:
+                r2 = quick_full_val_r2(
+                    model, data["val"], target_idx, data["mean"], data["std"], device
+                )
+                print(
+                    f"ft step {num_steps} loss={loss.item():.4f} val_r2={r2:.4f} "
+                    f"({time.time() - train_start:.0f}s)",
+                    flush=True,
+                )
+                if r2 > best_ft_r2:
+                    best_ft_r2 = r2
+                    best_state = {k: v.clone() for k, v in model.state_dict().items()}
+    ft_seconds = time.time() - train_start
+    model.load_state_dict(best_state)
+    print(f"fine-tune done: {num_steps} steps, best full val_r2={best_ft_r2:.4f}", flush=True)
+
+    print("recomputing embeddings with fine-tuned encoder...", flush=True)
+    tr2 = extract_embeddings(model, data["train"], device)
+    va2 = extract_embeddings(model, data["val"], device)
+    r2_final, best2 = fit_ridge_heads(
+        tr2[0], tr2[1], tr2[2], va2[0], va2[1], va2[2],
+        data["train"][1], data["val"][1], target_idx, n_patches, d_model,
+    )
+    load_ridge_head(model, best2, n_channels, n_patches, d_model, horizon, device)
+    print(f"refit head on fine-tuned embeddings quick val_r2={r2_final:.4f}", flush=True)
+
+    enc_state = {k: v.cpu() for k, v in model.encoder.state_dict().items()}
+    enc_state["_head_in_features"] = n_channels * n_patches * d_model
+    enc_state["_n_channels"] = n_channels
+    torch.save(enc_state, FINETUNED_ENCODER_PATH)
 
     best_metrics, _, _ = evaluate_split(
         model, data["val"], target_idx, data["mean"], data["std"],
@@ -234,7 +319,7 @@ def main():
     print(f"val_r2:           {best_metrics['R2']:.6f}")
     print(f"val_mse:          {best_metrics['MSE']:.6f}")
     print(f"val_rmse:         {best_metrics['RMSE']:.6f}")
-    print(f"training_seconds: {training_seconds:.1f}")
+    print(f"training_seconds: {ft_seconds:.1f}")
     print(f"total_seconds:    {time.time() - t_start:.1f}")
     print(f"num_steps:        {num_steps}")
     print(f"model_name:       {MODEL_NAME}")
