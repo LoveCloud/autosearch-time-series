@@ -193,15 +193,26 @@ def main():
         preds_va = np.zeros((len(X_va), horizon))
         coefs = np.zeros((horizon, n))
         for h in range(horizon):
-            best_mse, best_a = float("inf"), None
-            for alpha in RIDGE_ALPHAS:
-                a = np.linalg.solve(K + alpha * np.eye(n), Yc[:, h])
-                p = Kv @ a + ym[0, h]
-                p_out = p * s_va[:, 0] + m_va[:, 0]
-                mse = float(np.mean((y_va_out[:, h] - p_out) ** 2))
-                num_steps += 1
-                if mse < best_mse:
-                    best_mse, best_a = mse, a
+            w = np.ones(n)
+            best_a = None
+            for _ in range(3):
+                sw = np.sqrt(w)
+                Kw = sw[:, None] * K * sw[None, :]
+                rhs = sw * Yc[:, h]
+                best_mse, best_a_it = float("inf"), None
+                for alpha in RIDGE_ALPHAS:
+                    a = np.linalg.solve(Kw + alpha * np.eye(n), rhs)
+                    a = sw * a
+                    p = Kv @ a + ym[0, h]
+                    p_out = p * s_va[:, 0] + m_va[:, 0]
+                    mse = float(np.mean((y_va_out[:, h] - p_out) ** 2))
+                    num_steps += 1
+                    if mse < best_mse:
+                        best_mse, best_a_it = mse, a
+                best_a = best_a_it
+                resid = Yc[:, h] - K @ best_a
+                scale = 1.345 * np.median(np.abs(resid)) + 1e-8
+                w = np.minimum(1.0, scale / np.abs(resid))
             preds_va[:, h] = best_a @ Kv.T + ym[0, h]
             coefs[h] = best_a
         W = ((Xc.T @ coefs.T).T) / xs
