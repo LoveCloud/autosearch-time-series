@@ -16,12 +16,12 @@ from prepare import (
 )
 
 MODEL_NAME = "AutonLab/MOMENT-1-base"
-BATCH_SIZE = 32
+BATCH_SIZE = 64
 HEAD_DROPOUT = 0.0
 FREEZE_ENCODER = True
 FREEZE_EMBEDDER = True
 RIDGE_ALPHAS = list(np.logspace(-1, 7, 17))
-SEGMENT_CHOICES = [1, 2, 4, 8, 16, 32]
+SEGMENT_CHOICES = [1, 2, 4, 8, 16]
 N_BAGS = 25
 N_CHANNELS = 19
 SEED = 42
