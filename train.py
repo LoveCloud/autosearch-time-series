@@ -23,6 +23,7 @@ FREEZE_EMBEDDER = True
 RIDGE_ALPHAS = list(np.logspace(-1, 7, 17))
 SEGMENT_CHOICES = [1, 2, 4, 8, 16]
 N_BAGS = 25
+RECENCY_TAU = 100.0
 N_CHANNELS = 19
 SEED = 42
 
@@ -253,14 +254,26 @@ def main():
     Yc = y_norm - ym
     rng = np.random.default_rng(SEED)
     n = len(Xc)
+    w_rec = np.exp(-(n - 1 - np.arange(n)) / RECENCY_TAU)
+    w_rec *= n / w_rec.sum()
     A_bag = np.zeros((n, horizon))
+    K_full = Xc @ Xc.T
     for h in range(horizon):
         alpha_h = best_alpha_per_h[h]
+        Yc_h = Yc[:, h]
+        A = np.linalg.solve(K_full + alpha_h * np.eye(n), Yc_h)
+        for _ in range(2):
+            rms = np.abs(Yc_h - K_full @ A)
+            scale = 1.345 * np.median(rms) + 1e-8
+            w = w_rec * np.minimum(1.0, scale / rms)
+            sw = np.sqrt(w)
+            Kw = sw[:, None] * K_full * sw[None, :]
+            A = sw * np.linalg.solve(Kw + alpha_h * np.eye(n), sw * Yc_h)
         for _ in range(N_BAGS):
             idx = rng.integers(0, n, n)
-            Kb = (Xc[idx] @ Xc[idx].T) + alpha_h * np.eye(n)
-            A_b = np.linalg.solve(Kb, Yc[idx, h])
-            np.add.at(A_bag[:, h], idx, A_b)
+            Kb = Kw[np.ix_(idx, idx)] + alpha_h * np.eye(n)
+            A_b = np.linalg.solve(Kb, (sw * Yc_h)[idx])
+            np.add.at(A_bag[:, h], idx, sw * A_b)
         num_steps += N_BAGS
     A_bag /= N_BAGS
     W = ((Xc.T @ A_bag).T) / xs
