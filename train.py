@@ -191,37 +191,55 @@ def main():
     for num_segments in SEGMENT_CHOICES:
         X = seg_pool(num_segments)
         for alpha in RIDGE_ALPHAS:
-            fold_r2 = []
-            fold_m = []
+            fold_preds = []
             for v_lo, v_hi in fold_bounds:
                 tr_idx = np.arange(0, v_lo)
                 va_idx = np.arange(v_lo, v_hi)
                 p = fit_fold(X, tr_idx, va_idx, alpha)
-                fm = fold_metrics(va_idx, p)
-                fold_r2.append(fm["R2"])
-                fold_m.append(fm)
+                fold_preds.append(p)
                 num_steps += 1
-            results[(num_segments, alpha)] = (fold_r2, fold_m)
-        best_a = max(
-            RIDGE_ALPHAS, key=lambda a: np.mean(results[(num_segments, a)][0])
-        )
+            results[(num_segments, alpha)] = fold_preds
+
+    def score_segment(num_segments, alpha_per_h):
+        fold_r2, fold_m = [], []
+        for f, (v_lo, v_hi) in enumerate(fold_bounds):
+            va_idx = np.arange(v_lo, v_hi)
+            p = np.zeros((len(va_idx), horizon))
+            for h in range(horizon):
+                p[:, h] = results[(num_segments, alpha_per_h[h])][f][:, h]
+            fm = fold_metrics(va_idx, p)
+            fold_r2.append(fm["R2"])
+            fold_m.append(fm)
+        return fold_r2, fold_m
+
+    best_val_r2, best = float("-inf"), None
+    for num_segments in SEGMENT_CHOICES:
+        mse_h = np.zeros((len(RIDGE_ALPHAS), horizon))
+        for ai, alpha in enumerate(RIDGE_ALPHAS):
+            for f, (v_lo, v_hi) in enumerate(fold_bounds):
+                va_idx = np.arange(v_lo, v_hi)
+                p = results[(num_segments, alpha)][f]
+                p_out = (p * s_all[va_idx] + m_all[va_idx]) * t_std + t_mean
+                y_out = y_all[va_idx] * t_std + t_mean
+                mse_h[ai] += np.mean((y_out - p_out) ** 2, axis=0) / len(fold_bounds)
+        alpha_per_h = [RIDGE_ALPHAS[i] for i in np.argmin(mse_h, axis=0)]
+        fold_r2, fold_m = score_segment(num_segments, alpha_per_h)
+        mean_r2 = float(np.mean(fold_r2))
         print(
-            f"segments={num_segments} best_alpha={best_a:.3g} "
-            f"fold_r2={['%.4f' % r for r in results[(num_segments, best_a)][0]]} "
-            f"mean={np.mean(results[(num_segments, best_a)][0]):.4f}",
+            f"segments={num_segments} per-h alpha fold_r2={['%.4f' % r for r in fold_r2]} "
+            f"mean={mean_r2:.4f}",
             flush=True,
         )
+        if mean_r2 > best_val_r2:
+            best_val_r2 = mean_r2
+            best = (num_segments, alpha_per_h, fold_r2, fold_m)
 
-    best_key = max(results, key=lambda k: np.mean(results[k][0]))
-    best_segments, best_alpha = best_key
-    best_fold_r2, best_fold_m = results[best_key]
-    best_val_r2 = float(np.mean(best_fold_r2))
+    best_segments, best_alpha_per_h, best_fold_r2, best_fold_m = best
     best_val_mse = float(np.mean([m["MSE"] for m in best_fold_m]))
     best_val_rmse = float(np.mean([m["RMSE"] for m in best_fold_m]))
     training_seconds = time.time() - train_start
     print(
-        f"selected segments={best_segments} alpha={best_alpha:.3g} "
-        f"cv_r2={best_val_r2:.4f}",
+        f"selected segments={best_segments} cv_r2={best_val_r2:.4f}",
         flush=True,
     )
 
@@ -234,12 +252,14 @@ def main():
     rng = np.random.default_rng(SEED)
     n = len(Xc)
     A_bag = np.zeros((n, horizon))
-    for _ in range(N_BAGS):
-        idx = rng.integers(0, n, n)
-        Kb = (Xc[idx] @ Xc[idx].T) + best_alpha * np.eye(n)
-        A_b = np.linalg.solve(Kb, Yc[idx])
-        np.add.at(A_bag, idx, A_b)
-        num_steps += 1
+    for h in range(horizon):
+        alpha_h = best_alpha_per_h[h]
+        for _ in range(N_BAGS):
+            idx = rng.integers(0, n, n)
+            Kb = (Xc[idx] @ Xc[idx].T) + alpha_h * np.eye(n)
+            A_b = np.linalg.solve(Kb, Yc[idx, h])
+            np.add.at(A_bag[:, h], idx, A_b)
+        num_steps += N_BAGS
     A_bag /= N_BAGS
     W = ((Xc.T @ A_bag).T) / xs
     b = ym.flatten() - ((xm / xs) @ (Xc.T @ A_bag)).flatten()
