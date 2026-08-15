@@ -1,3 +1,4 @@
+import os
 import time
 
 import numpy as np
@@ -76,6 +77,28 @@ def extract_embeddings(model, pair, device):
     return torch.cat(embs), torch.cat(means), torch.cat(stds)
 
 
+def get_embeddings(model, data, device):
+    os.makedirs("checkpoints", exist_ok=True)
+    cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}.npz")
+    if os.path.exists(cache):
+        z = np.load(cache)
+        to_t = lambda k: torch.from_numpy(z[k])
+        print(f"loaded cached embeddings from {cache}", flush=True)
+        return (
+            (to_t("tr_emb"), to_t("tr_mean"), to_t("tr_std")),
+            (to_t("va_emb"), to_t("va_mean"), to_t("va_std")),
+        )
+    print("precomputing frozen-encoder embeddings...", flush=True)
+    tr = extract_embeddings(model, data["train"], device)
+    va = extract_embeddings(model, data["val"], device)
+    np.savez(
+        cache,
+        tr_emb=tr[0].numpy(), tr_mean=tr[1].numpy(), tr_std=tr[2].numpy(),
+        va_emb=va[0].numpy(), va_mean=va[1].numpy(), va_std=va[2].numpy(),
+    )
+    return tr, va
+
+
 def save_checkpoint(model, val_metrics):
     head_state = {k: v.cpu() for k, v in model.head.state_dict().items()}
     torch.save(
@@ -109,9 +132,9 @@ def main():
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f"trainable params: {sum(p.numel() for p in trainable):,}", flush=True)
 
-    print("precomputing frozen-encoder embeddings...", flush=True)
-    tr_emb, tr_mean, tr_std = extract_embeddings(model, data["train"], device)
-    va_emb, va_mean, va_std = extract_embeddings(model, data["val"], device)
+    (tr_emb, tr_mean, tr_std), (va_emb, va_mean, va_std) = get_embeddings(
+        model, data, device
+    )
     print(f"embeddings: train={tuple(tr_emb.shape)} val={tuple(va_emb.shape)}", flush=True)
 
     from sklearn.linear_model import Ridge
