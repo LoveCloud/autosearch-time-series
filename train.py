@@ -164,8 +164,17 @@ def main():
         Xc = (X_tr - xm) / xs
         Yc = y_tr - ym
         n = len(Xc)
-        A = np.linalg.solve(Xc @ Xc.T + alpha * np.eye(n), Yc)
-        p = ((X_va - xm) / xs) @ Xc.T @ A + ym
+        K = Xc @ Xc.T
+        Kv = ((X_va - xm) / xs) @ Xc.T
+        A = np.linalg.solve(K + alpha * np.eye(n), Yc)
+        for _ in range(2):
+            resid = Yc - K @ A
+            scale = 1.345 * np.median(np.abs(resid)) + 1e-8
+            w = np.minimum(1.0, scale / np.abs(resid))
+            sw = np.sqrt(w)
+            Kw = sw[:, None] * K * sw[None, :]
+            A = sw[:, None] * np.linalg.solve(Kw + alpha * np.eye(n), sw[:, None] * Yc)
+        p = Kv @ A + ym
         return p
 
     t_std = float(data["std"][target_idx])
