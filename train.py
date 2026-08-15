@@ -23,6 +23,7 @@ FREEZE_ENCODER = True
 FREEZE_EMBEDDER = True
 RIDGE_ALPHAS = list(np.logspace(0, 7, 15))
 SEGMENT_CHOICES = [1, 4, 8]
+N_CHANNELS = 19
 SEED = 42
 
 
@@ -52,6 +53,9 @@ def create_model(horizon: int = HORIZON):
         },
     )
     model.init()
+    n_patches = INPUT_LEN // model.patch_len
+    in_features = N_CHANNELS * n_patches * model.config.d_model
+    model.head = CrossChannelHead(in_features, horizon, N_CHANNELS)
     return model
 
 
@@ -218,7 +222,6 @@ def main():
         w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
     )
     in_features = n_channels * n_patches * d_model
-    model.head = CrossChannelHead(in_features, horizon, n_channels).to(device)
     with torch.no_grad():
         model.head.linear.weight.copy_(w_flat)
         model.head.linear.bias.copy_(torch.from_numpy(b).float())
