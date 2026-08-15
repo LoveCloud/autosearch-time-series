@@ -64,6 +64,36 @@ def split_windows(values: np.ndarray, train_ratio=0.8, val_ratio=0.1):
     return train, val, test, split_info
 
 
+N_FOLDS = 3
+
+
+def split_folds(values: np.ndarray, n_folds: int = N_FOLDS,
+                train_ratio=0.8, val_ratio=0.1):
+    n = len(values)
+    window = INPUT_LEN + HORIZON
+    val_end = int(n * (train_ratio + val_ratio))
+
+    def make(start_lo: int, start_hi: int):
+        xs, ys = [], []
+        for s in range(start_lo, start_hi + 1):
+            xs.append(values[s : s + INPUT_LEN])
+            ys.append(values[s + INPUT_LEN : s + window])
+        return (
+            torch.from_numpy(np.stack(xs)).permute(0, 2, 1).float(),
+            torch.from_numpy(np.stack(ys)).permute(0, 2, 1).float(),
+        )
+
+    pre = make(0, val_end - window)
+    n_pre = len(pre[0])
+    val_sz = n_pre // (2 * n_folds)
+    folds = []
+    for i in range(n_folds):
+        v_lo = n_pre - (n_folds - i) * val_sz
+        v_hi = n_pre - (n_folds - i - 1) * val_sz
+        folds.append(((pre[0][:v_lo], pre[1][:v_lo]), (pre[0][v_lo:v_hi], pre[1][v_lo:v_hi])))
+    return folds, pre
+
+
 def standardize(train, val, test):
     mean = train[0].mean(dim=(0, 2))
     std = train[0].std(dim=(0, 2)).clamp_min(1e-6)
@@ -81,6 +111,13 @@ def load_dataset(csv_path: str = CSV_PATH):
     times, values, feature_cols, target_idx = load_series(csv_path)
     train, val, test, split_info = split_windows(values)
     train, val, test, mean, std = standardize(train, val, test)
+    folds_raw, pre_raw = split_folds(values)
+    scale = lambda pair: (
+        (pair[0] - torch.from_numpy(mean).view(1, -1, 1)) / torch.from_numpy(std).view(1, -1, 1),
+        (pair[1] - torch.from_numpy(mean).view(1, -1, 1)) / torch.from_numpy(std).view(1, -1, 1),
+    )
+    folds = [(scale(ftr), scale(fva)) for ftr, fva in folds_raw]
+    pre = scale(pre_raw)
     return {
         "times": times,
         "values": values,
@@ -89,6 +126,8 @@ def load_dataset(csv_path: str = CSV_PATH):
         "train": train,
         "val": val,
         "test": test,
+        "folds": folds,
+        "pre": pre,
         "mean": mean,
         "std": std,
         "split_info": split_info,

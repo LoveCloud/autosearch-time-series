@@ -27,7 +27,9 @@
 - 安装新依赖（只用 `pyproject.toml` 中已有的）。
 - 修改评估 harness。`prepare.py` 中的 `evaluate_split` / `regression_metrics` 是 ground truth。
 
-**目标：val_r2 越高越好**（验证集 R²）。同时记录 val_mse / val_rmse。预算固定 5 分钟，无需担心训练时长——唯一约束是代码不崩溃且能在预算内完成。
+**目标：val_r2 越高越好**。评估设计：**3 折 walk-forward 交叉验证**——测试集前的全部窗口（约 554 个）按时间分成 3 折，每折用之前所有窗口训练、在后续 92 窗口块上验证；val_r2 = 3 折 R² 的均值（输出空间、原始量纲）。val_mse/val_rmse 为折均值。这样选择信号来自 ~276 个不同区制的验证窗口，比单一 val split 稳健得多。测试集（最后 10%）只有 `evaluate.py` 能用。预算固定 5 分钟，无需担心训练时长——唯一约束是代码不崩溃且能在预算内完成。
+
+**选择自由度控制**：验证窗口有限，超参/结构选择自由度越低越好（全局超参优先于逐 horizon 选择）。
 
 **硬件现实**：本机 MPS 比 CPU 慢（MOMENT-1-small: CPU ~6s/step, MPS ~9s/step；large 完全不可用，~170s/step）。默认在 CPU 上训练。MOMENT-1-base 约 21s/step(CPU)，可尝试但步数很少。冻结 encoder 时，可考虑缓存 encoder 输出避免重复前向。
 
