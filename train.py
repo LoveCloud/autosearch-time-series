@@ -175,9 +175,8 @@ def main():
 
     train_start = time.time()
     horizon = y_tr.shape[1]
-    best_val_r2 = float("-inf")
-    best = None
     num_steps = 0
+    per_seg = {}
     for num_segments in SEGMENT_CHOICES:
         X_tr = seg_pool_features(tr_emb, num_segments, n_patches, d_model)
         X_va = seg_pool_features(va_emb, num_segments, n_patches, d_model)
@@ -205,23 +204,60 @@ def main():
                     best_mse, best_a = mse, a
             preds_va[:, h] = best_a @ Kv.T + ym[0, h]
             coefs[h] = best_a
+        W = ((Xc.T @ coefs.T).T) / xs
+        b = ym.flatten() - ((xm / xs) @ (Xc.T @ coefs.T)).flatten()
         preds_va_out = preds_va * s_va + m_va
         r2 = regression_metrics(y_va_out, preds_va_out)["R2"]
         print(f"segments={num_segments} ({n_feat} feats) quick val_r2={r2:.4f}", flush=True)
-        if r2 > best_val_r2:
-            W = ((Xc.T @ coefs.T).T) / xs
-            b = ym.flatten() - ((xm / xs) @ (Xc.T @ coefs.T)).flatten()
-            best_val_r2 = r2
-            best = (W, b, num_segments)
+        per_seg[num_segments] = (preds_va_out, W, b)
+
+    best_val_r2 = float("-inf")
+    seg_mse = {
+        s: np.mean((y_va_out - per_seg[s][0]) ** 2, axis=0) for s in SEGMENT_CHOICES
+    }
+    best_seg_per_h = np.argmin(
+        np.stack([seg_mse[s] for s in SEGMENT_CHOICES]), axis=0
+    )
+    preds_mix = np.zeros_like(y_va_out)
+    for h in range(horizon):
+        s = SEGMENT_CHOICES[best_seg_per_h[h]]
+        preds_mix[:, h] = per_seg[s][0][:, h]
+    mix_r2 = regression_metrics(y_va_out, preds_mix)["R2"]
+    single_r2s = {
+        s: regression_metrics(y_va_out, per_seg[s][0])["R2"] for s in SEGMENT_CHOICES
+    }
+    best_single = max(single_r2s, key=single_r2s.get)
+    print(f"per-horizon segment mix quick val_r2={mix_r2:.4f}", flush=True)
+    if mix_r2 > single_r2s[best_single]:
+        best_val_r2 = mix_r2
+        W_full = np.zeros((horizon, n_channels, n_patches, d_model))
+        b_full = np.zeros(horizon)
+        for h in range(horizon):
+            s = SEGMENT_CHOICES[best_seg_per_h[h]]
+            W_s, b_s, _ = per_seg[s][1], per_seg[s][2], None
+            k = n_patches // s
+            w_row = W_s[h].reshape(n_channels, s, d_model)
+            W_full[h] = np.repeat(w_row, k, axis=1) / k
+            b_full[h] = b_s[h]
+        best = (W_full.reshape(horizon, -1), b_full, "mix")
+        print(f"using per-horizon segment mix: {best_seg_per_h.tolist()}", flush=True)
+    else:
+        best_val_r2 = single_r2s[best_single]
+        W, b, _ = per_seg[best_single][1], per_seg[best_single][2], None
+        best = (W, b, best_single)
+        print(f"using single segments={best_single}", flush=True)
     training_seconds = time.time() - train_start
     print(f"quick val_r2={best_val_r2:.4f}", flush=True)
 
     W, b, num_segments = best
-    k = n_patches // num_segments
-    w_seg = torch.from_numpy(W).float().reshape(horizon, n_channels, num_segments, d_model)
-    w_flat = (
-        w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
-    )
+    if num_segments == "mix":
+        w_flat = torch.from_numpy(W).float()
+    else:
+        k = n_patches // num_segments
+        w_seg = torch.from_numpy(W).float().reshape(horizon, n_channels, num_segments, d_model)
+        w_flat = (
+            w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
+        )
     in_features = n_channels * n_patches * d_model
     with torch.no_grad():
         model.head.linear.weight.copy_(w_flat)
