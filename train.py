@@ -277,7 +277,7 @@ def main():
             idx = rng.integers(0, n, n)
             Kb = Kw[np.ix_(idx, idx)] + alpha_h * np.eye(n)
             A_b = np.linalg.solve(Kb, (sw * Yc_h)[idx])
-            np.add.at(A_bag[:, h], idx, sw * A_b)
+            np.add.at(A_bag[:, h], idx, sw[idx] * A_b)
         num_steps += N_BAGS
     A_bag /= N_BAGS
     beta = (Xc.T @ A_bag).T
