@@ -183,10 +183,11 @@ def main():
         X_va = seg_pool_features(va_emb, num_segments, n_patches, d_model)
         n_feat = X_tr.shape[1]
         xm = X_tr.mean(axis=0, keepdims=True)
+        xs = X_tr.std(axis=0, keepdims=True) + 1e-8
         ym = y_tr.mean(axis=0, keepdims=True)
-        Xc = X_tr - xm
+        Xc = (X_tr - xm) / xs
         Yc = y_tr - ym
-        Xv = X_va - xm
+        Xv = (X_va - xm) / xs
         n = len(Xc)
         K = Xc @ Xc.T
         Kv = Xv @ Xc.T
@@ -208,8 +209,8 @@ def main():
         r2 = regression_metrics(y_va_out, preds_va_out)["R2"]
         print(f"segments={num_segments} ({n_feat} feats) quick val_r2={r2:.4f}", flush=True)
         if r2 > best_val_r2:
-            W = (Xc.T @ coefs.T).T
-            b = ym.flatten() - (xm @ W.T).flatten()
+            W = ((Xc.T @ coefs.T).T) / xs
+            b = ym.flatten() - ((xm / xs) @ (Xc.T @ coefs.T)).flatten()
             best_val_r2 = r2
             best = (W, b, num_segments)
     training_seconds = time.time() - train_start
