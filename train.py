@@ -21,9 +21,18 @@ BATCH_SIZE = 32
 HEAD_DROPOUT = 0.0
 FREEZE_ENCODER = True
 FREEZE_EMBEDDER = True
-RIDGE_ALPHAS = [0.1, 1.0, 10.0, 100.0, 1000.0, 1e4, 1e5]
-SEGMENT_CHOICES = [4, 8, 16, 32]
+RIDGE_ALPHAS = [1.0, 10.0, 100.0, 1000.0, 1e4, 1e5, 1e6]
+SEGMENT_CHOICES = [1, 4, 8]
 SEED = 42
+
+
+class CrossChannelHead(torch.nn.Module):
+    def __init__(self, in_features: int, horizon: int):
+        super().__init__()
+        self.linear = torch.nn.Linear(in_features, horizon)
+
+    def forward(self, x, input_mask=None):
+        return self.linear(x.reshape(x.shape[0], -1))
 
 
 def create_model(horizon: int = HORIZON):
@@ -113,6 +122,12 @@ def save_checkpoint(model, val_metrics):
     )
 
 
+def seg_pool_features(emb, num_segments, n_patches, d_model):
+    n, c = emb.shape[0], emb.shape[1]
+    e = emb.reshape(n, c, num_segments, n_patches // num_segments, d_model)
+    return e.mean(dim=3).reshape(n, -1).double().numpy()
+
+
 def main():
     t_start = time.time()
     set_seed(SEED)
@@ -137,73 +152,75 @@ def main():
     )
     print(f"embeddings: train={tuple(tr_emb.shape)} val={tuple(va_emb.shape)}", flush=True)
 
-    from sklearn.linear_model import Ridge
-
+    n_channels = tr_emb.shape[1]
     n_patches = tr_emb.shape[2]
     d_model = tr_emb.shape[3]
-
-    def features(emb, num_segments):
-        e = emb[:, target_idx]
-        e = e.reshape(len(e), num_segments, n_patches // num_segments, d_model)
-        return e.mean(dim=2).reshape(len(e), -1).numpy()
 
     def target_norm(pair, mean, stdev):
         y = pair[1][:, target_idx, :]
         m = mean[:, target_idx, :]
         s = stdev[:, target_idx, :]
-        return ((y - m) / s).numpy()
+        return ((y - m) / s).double().numpy()
 
     y_tr = target_norm(data["train"], tr_mean, tr_std)
-    y_va_out = data["val"][1][:, target_idx, :].numpy()
-    m_va = va_mean[:, target_idx, :].numpy()
-    s_va = va_std[:, target_idx, :].numpy()
+    y_va_out = data["val"][1][:, target_idx, :].double().numpy()
+    m_va = va_mean[:, target_idx, :].double().numpy()
+    s_va = va_std[:, target_idx, :].double().numpy()
 
     train_start = time.time()
     horizon = y_tr.shape[1]
     best_val_r2 = float("-inf")
-    best_w_rows = best_b_rows = best_segments = None
+    best = None
     num_steps = 0
     for num_segments in SEGMENT_CHOICES:
-        X_tr = features(tr_emb, num_segments)
-        X_va = features(va_emb, num_segments)
+        X_tr = seg_pool_features(tr_emb, num_segments, n_patches, d_model)
+        X_va = seg_pool_features(va_emb, num_segments, n_patches, d_model)
+        n_feat = X_tr.shape[1]
+        xm = X_tr.mean(axis=0, keepdims=True)
+        ym = y_tr.mean(axis=0, keepdims=True)
+        Xc = X_tr - xm
+        Yc = y_tr - ym
+        Xv = X_va - xm
+        n = len(Xc)
+        K = Xc @ Xc.T
+        Kv = Xv @ Xc.T
         preds_va = np.zeros((len(X_va), horizon))
-        w_rows = np.zeros((horizon, X_tr.shape[1]))
-        b_rows = np.zeros(horizon)
+        coefs = np.zeros((horizon, n))
         for h in range(horizon):
-            best_mse, best_fit = float("inf"), None
+            best_mse, best_a = float("inf"), None
             for alpha in RIDGE_ALPHAS:
-                ridge = Ridge(alpha=alpha).fit(X_tr, y_tr[:, h])
-                p = ridge.predict(X_va)
-                mse = float(np.mean((y_va_out[:, h] - (p * s_va[:, 0] + m_va[:, 0])) ** 2))
+                a = np.linalg.solve(K + alpha * np.eye(n), Yc[:, h])
+                p = Kv @ a + ym[0, h]
+                p_out = p * s_va[:, 0] + m_va[:, 0]
+                mse = float(np.mean((y_va_out[:, h] - p_out) ** 2))
                 num_steps += 1
                 if mse < best_mse:
-                    best_mse, best_fit = mse, ridge
-            preds_va[:, h] = best_fit.predict(X_va)
-            w_rows[h] = best_fit.coef_
-            b_rows[h] = best_fit.intercept_
+                    best_mse, best_a = mse, a
+            preds_va[:, h] = best_a @ Kv.T + ym[0, h]
+            coefs[h] = best_a
         preds_va_out = preds_va * s_va + m_va
         r2 = regression_metrics(y_va_out, preds_va_out)["R2"]
-        print(f"segments={num_segments} quick val_r2={r2:.4f}", flush=True)
+        print(f"segments={num_segments} ({n_feat} feats) quick val_r2={r2:.4f}", flush=True)
         if r2 > best_val_r2:
-            best_val_r2, best_w_rows, best_b_rows, best_segments = (
-                r2, w_rows, b_rows, num_segments,
-            )
+            W = (Xc.T @ coefs.T).T
+            b = ym.flatten() - (xm @ W.T).flatten()
+            best_val_r2 = r2
+            best = (W, b, num_segments)
     training_seconds = time.time() - train_start
-    print(f"best segments={best_segments} quick val_r2={best_val_r2:.4f}", flush=True)
+    print(f"quick val_r2={best_val_r2:.4f}", flush=True)
 
-    n_patches_per_seg = n_patches // best_segments
-    w_pool = torch.from_numpy(best_w_rows).float()
-    b = torch.from_numpy(best_b_rows).float()
-    w_seg = w_pool.reshape(horizon, best_segments, d_model)
+    W, b, num_segments = best
+    k = n_patches // num_segments
+    w_seg = torch.from_numpy(W).float().reshape(horizon, n_channels, num_segments, d_model)
     w_flat = (
-        w_seg.repeat_interleave(n_patches_per_seg, dim=1)
-        .reshape(horizon, -1)
-        / n_patches_per_seg
+        w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
     )
+    in_features = n_channels * n_patches * d_model
+    model.head = CrossChannelHead(in_features, horizon).to(device)
     with torch.no_grad():
         model.head.linear.weight.copy_(w_flat)
-        model.head.linear.bias.copy_(b)
-    print("loaded ridge head into ForecastingHead", flush=True)
+        model.head.linear.bias.copy_(torch.from_numpy(b).float())
+    print(f"loaded cross-channel ridge head (segments={num_segments})", flush=True)
 
     best_metrics, _, _ = evaluate_split(
         model, data["val"], target_idx, data["mean"], data["std"],
