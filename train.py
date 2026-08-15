@@ -168,9 +168,9 @@ def main():
         Kv = ((X_va - xm) / xs) @ Xc.T
         A = np.linalg.solve(K + alpha * np.eye(n), Yc)
         for _ in range(2):
-            resid = Yc - K @ A
-            scale = 1.345 * np.median(np.abs(resid)) + 1e-8
-            w = np.minimum(1.0, scale / np.abs(resid))
+            rms = np.sqrt(np.mean((Yc - K @ A) ** 2, axis=1))
+            scale = 1.345 * np.median(rms) + 1e-8
+            w = np.minimum(1.0, scale / rms)
             sw = np.sqrt(w)
             Kw = sw[:, None] * K * sw[None, :]
             A = sw[:, None] * np.linalg.solve(Kw + alpha * np.eye(n), sw[:, None] * Yc)
