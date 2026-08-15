@@ -31,11 +31,15 @@ SEED = 42
 class CrossChannelHead(torch.nn.Module):
     def __init__(self, in_features: int, horizon: int, n_channels: int):
         super().__init__()
+        self.register_buffer("feat_mean", torch.zeros(in_features))
+        self.register_buffer("feat_std", torch.ones(in_features))
         self.linear = torch.nn.Linear(in_features, horizon)
         self.n_channels = n_channels
 
     def forward(self, x, input_mask=None):
-        out = self.linear(x.reshape(x.shape[0], -1))
+        f = x.reshape(x.shape[0], -1)
+        f = (f - self.feat_mean) / self.feat_std
+        out = self.linear(f)
         return out.unsqueeze(1).repeat(1, self.n_channels, 1)
 
 
@@ -276,16 +280,24 @@ def main():
             np.add.at(A_bag[:, h], idx, sw * A_b)
         num_steps += N_BAGS
     A_bag /= N_BAGS
-    W = ((Xc.T @ A_bag).T) / xs
-    W[:, xs.flatten() < 1e-3] = 0.0
-    b = ym.flatten() - (xm @ W.T).flatten()
+    beta = (Xc.T @ A_bag).T
+    beta[:, xs.flatten() < 5e-2] = 0.0
+    b = ym.flatten()
 
     k = n_patches // best_segments
-    w_seg = torch.from_numpy(W).float().reshape(horizon, n_channels, best_segments, d_model)
+    w_seg = torch.from_numpy(beta).float().reshape(horizon, n_channels, best_segments, d_model)
     w_flat = w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
+    xm_s = torch.from_numpy(xm).float().reshape(n_channels, best_segments, d_model)
+    xs_s = torch.from_numpy(xs).float().reshape(n_channels, best_segments, d_model)
     with torch.no_grad():
         model.head.linear.weight.copy_(w_flat)
         model.head.linear.bias.copy_(torch.from_numpy(b).float())
+        model.head.feat_mean.copy_(
+            xm_s.repeat_interleave(k, dim=1).reshape(-1)
+        )
+        model.head.feat_std.copy_(
+            xs_s.repeat_interleave(k, dim=1).reshape(-1)
+        )
     print("loaded bagged ridge head into CrossChannelHead", flush=True)
 
     save_checkpoint(model, {"R2": best_val_r2, "folds": best_fold_r2})
