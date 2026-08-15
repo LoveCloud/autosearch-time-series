@@ -217,12 +217,12 @@ def main():
                 w = np.minimum(1.0, scale / np.abs(resid))
             rng = np.random.default_rng(SEED + h)
             bag_a = np.zeros(n)
-            for _ in range(9):
+            for _ in range(25):
                 idx = rng.integers(0, n, n)
                 Kw_b = Kw[np.ix_(idx, idx)]
                 a_b = np.linalg.solve(Kw_b + best_alpha * np.eye(n), (sw * Yc[:, h])[idx])
                 bag_a += np.bincount(idx, weights=sw[idx] * a_b, minlength=n)
-            bag_a /= 9
+            bag_a /= 25
             p_bag = Kv @ bag_a + ym[0, h]
             p_out_bag = p_bag * s_va[:, 0] + m_va[:, 0]
             mse_bag = float(np.mean((y_va_out[:, h] - p_out_bag) ** 2))
