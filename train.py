@@ -277,7 +277,8 @@ def main():
         num_steps += N_BAGS
     A_bag /= N_BAGS
     W = ((Xc.T @ A_bag).T) / xs
-    b = ym.flatten() - ((xm / xs) @ (Xc.T @ A_bag)).flatten()
+    W[:, xs.flatten() < 1e-3] = 0.0
+    b = ym.flatten() - (xm @ W.T).flatten()
 
     k = n_patches // best_segments
     w_seg = torch.from_numpy(W).float().reshape(horizon, n_channels, best_segments, d_model)
