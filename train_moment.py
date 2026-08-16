@@ -17,17 +17,17 @@ from prepare import (
 
 MODEL_NAME = "AutonLab/MOMENT-1-base"
 BATCH_SIZE = 32
-HEAD_DROPOUT = 0.1
+HEAD_DROPOUT = 0.2
 N_CHANNELS = 19
 SEED = 42
-LEARNING_RATE = 1e-3
-NUM_EPOCHS = 50
-EARLY_STOP_PATIENCE = 5
+LEARNING_RATE = 5e-4
+NUM_EPOCHS = 100
+EARLY_STOP_PATIENCE = 10
 
 
 class NonLinearHead(torch.nn.Module):
     """非线性预测头"""
-    def __init__(self, in_features: int, horizon: int, n_channels: int, hidden_dim: int = 256):
+    def __init__(self, in_features: int, horizon: int, n_channels: int, hidden_dim: int = 128):
         super().__init__()
         self.n_channels = n_channels
         self.net = torch.nn.Sequential(
@@ -35,11 +35,7 @@ class NonLinearHead(torch.nn.Module):
             torch.nn.LayerNorm(hidden_dim),
             torch.nn.GELU(),
             torch.nn.Dropout(HEAD_DROPOUT),
-            torch.nn.Linear(hidden_dim, hidden_dim // 2),
-            torch.nn.LayerNorm(hidden_dim // 2),
-            torch.nn.GELU(),
-            torch.nn.Dropout(HEAD_DROPOUT),
-            torch.nn.Linear(hidden_dim // 2, horizon),
+            torch.nn.Linear(hidden_dim, horizon),
         )
 
     def forward(self, x, input_mask=None):
