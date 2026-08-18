@@ -18,7 +18,7 @@ from prepare import (
     set_seed,
     write_metrics,
 )
-from train import create_model
+from train_moment import create_model
 
 
 def plot_setup():

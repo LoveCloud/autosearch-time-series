@@ -1,316 +1,163 @@
 import os
 import time
+import json
 
 import numpy as np
-import torch
+import pandas as pd
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.metrics import r2_score
 
 from prepare import (
-    CHECKPOINT_PATH,
-    HORIZON,
-    INPUT_LEN,
-    load_dataset,
-    make_loader,
-    regression_metrics,
-    save_scaler,
-    set_seed,
+    TARGET, TIME_COL, INPUT_LEN, HORIZON, CSV_PATH,
+    RESULTS_DIR, CHECKPOINT_DIR,
+    set_seed, regression_metrics,
 )
 
-MODEL_NAME = "AutonLab/MOMENT-1-base"
-BATCH_SIZE = 64
-HEAD_DROPOUT = 0.0
-FREEZE_ENCODER = True
-FREEZE_EMBEDDER = True
-RIDGE_ALPHAS = list(np.logspace(-1, 7, 17))
-SEGMENT_CHOICES = [1, 2, 4, 8, 16]
-N_BAGS = 25
-RECENCY_TAU = 1.5
-N_CHANNELS = 19
 SEED = 42
-
-
-class CrossChannelHead(torch.nn.Module):
-    def __init__(self, in_features: int, horizon: int, n_channels: int):
-        super().__init__()
-        self.register_buffer("feat_mean", torch.zeros(in_features))
-        self.register_buffer("feat_std", torch.ones(in_features))
-        self.linear = torch.nn.Linear(in_features, horizon)
-        self.n_channels = n_channels
-
-    def forward(self, x, input_mask=None):
-        f = x.reshape(x.shape[0], -1)
-        f = (f - self.feat_mean) / self.feat_std
-        out = self.linear(f)
-        return out.unsqueeze(1).repeat(1, self.n_channels, 1)
-
-
-def create_model(horizon: int = HORIZON):
-    from momentfm import MOMENTPipeline
-
-    model = MOMENTPipeline.from_pretrained(
-        MODEL_NAME,
-        model_kwargs={
-            "task_name": "forecasting",
-            "forecast_horizon": horizon,
-            "head_dropout": HEAD_DROPOUT,
-            "freeze_encoder": FREEZE_ENCODER,
-            "freeze_embedder": FREEZE_EMBEDDER,
-            "freeze_head": False,
-        },
-    )
-    model.init()
-    n_patches = INPUT_LEN // model.patch_len
-    in_features = N_CHANNELS * n_patches * model.config.d_model
-    model.head = CrossChannelHead(in_features, horizon, N_CHANNELS)
-    return model
-
-
-@torch.no_grad()
-def extract_embeddings(model, pair, device):
-    from momentfm.utils.masking import Masking
-
-    model.eval()
-    try:
-        model.encoder.gradient_checkpointing_disable()
-    except AttributeError:
-        pass
-    loader = make_loader(pair, BATCH_SIZE)
-    embs, means, stds = [], [], []
-    n_channels = pair[0].shape[1]
-    for x, _ in loader:
-        x = x.to(device)
-        mask = torch.ones(x.shape[0], x.shape[2], device=device)
-        x_n = model.normalizer(x=x, mask=mask, mode="norm")
-        means.append(model.normalizer.mean.cpu())
-        stds.append(model.normalizer.stdev.cpu())
-        x_n = torch.nan_to_num(x_n, nan=0, posinf=0, neginf=0)
-        x_tok = model.tokenizer(x=x_n)
-        enc_in = model.patch_embedding(x_tok, mask=torch.ones_like(mask))
-        n_patches = enc_in.shape[2]
-        enc_in = enc_in.reshape(-1, n_patches, model.config.d_model)
-        patch_mask = Masking.convert_seq_to_patch_view(mask, model.patch_len)
-        attention_mask = patch_mask.repeat_interleave(n_channels, dim=0)
-        out = model.encoder(inputs_embeds=enc_in, attention_mask=attention_mask)
-        enc_out = out.last_hidden_state.reshape(
-            -1, n_channels, n_patches, model.config.d_model
-        )
-        embs.append(enc_out.cpu())
-    return torch.cat(embs), torch.cat(means), torch.cat(stds)
-
-
-def get_embeddings(model, data, device):
-    os.makedirs("checkpoints", exist_ok=True)
-    cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}_pre.npz")
-    if os.path.exists(cache):
-        z = np.load(cache)
-        to_t = lambda k: torch.from_numpy(z[k])
-        print(f"loaded cached embeddings from {cache}", flush=True)
-        return to_t("emb"), to_t("mean"), to_t("std")
-    print("precomputing frozen-encoder embeddings (pre-test windows)...", flush=True)
-    emb, mean, std = extract_embeddings(model, data["pre"], device)
-    np.savez(cache, emb=emb.numpy(), mean=mean.numpy(), std=std.numpy())
-    return emb, mean, std
-
-
-def save_checkpoint(model, val_metrics):
-    head_state = {k: v.cpu() for k, v in model.head.state_dict().items()}
-    torch.save(
-        {
-            "head_state_dict": head_state,
-            "horizon": HORIZON,
-            "input_len": INPUT_LEN,
-            "model_name": MODEL_NAME,
-            "val_metrics": val_metrics,
-        },
-        CHECKPOINT_PATH,
-    )
+LAG_HORIZONS = [1, 2, 3, 6, 12, 24]
+ROLLING_WINDOWS = [6, 12, 24, 48]
 
 
 def main():
     t_start = time.time()
     set_seed(SEED)
-    device = torch.device("cpu")
-
-    data = load_dataset()
-    target_idx = data["target_idx"]
-    n_pre = len(data["pre"][0])
-    print(
-        f"device: {device} channels={len(data['feature_cols'])} target_idx={target_idx} "
-        f"pre={n_pre} test={len(data['test'][0])} folds={len(data['folds'])}"
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    
+    print("loading data...")
+    df = pd.read_csv(CSV_PATH)
+    df[TIME_COL] = pd.to_datetime(df[TIME_COL])
+    df = df.sort_values(TIME_COL).reset_index(drop=True)
+    df = df.ffill().bfill()
+    print(f"total samples: {len(df)}")
+    
+    proc_cols = [c for c in df.columns if c not in [TIME_COL, TARGET]]
+    print(f"process features: {len(proc_cols)}")
+    
+    print("\n=== 一步预测 (t -> t+1) ===")
+    df_1step = df.copy()
+    for lag in LAG_HORIZONS:
+        df_1step[f'lag{lag}'] = df_1step[TARGET].shift(lag)
+    
+    for window in ROLLING_WINDOWS:
+        df_1step[f'roll_mean{window}'] = df_1step[TARGET].shift(1).rolling(window).mean()
+        df_1step[f'roll_std{window}'] = df_1step[TARGET].shift(1).rolling(window).std()
+    
+    feature_cols_1step = (
+        [f'lag{lag}' for lag in LAG_HORIZONS] +
+        [f'roll_{stat}{w}' for stat in ['mean', 'std'] for w in ROLLING_WINDOWS] +
+        proc_cols
     )
-    save_scaler(
-        data["mean"], data["std"], data["feature_cols"], target_idx, data["split_info"]
+    
+    df_1step = df_1step.dropna()
+    print(f"samples after features: {len(df_1step)}")
+    
+    X_1step = df_1step[feature_cols_1step].values.astype(float)
+    y_1step = df_1step[TARGET].values
+    
+    n = len(X_1step)
+    train_end = int(n * 0.8)
+    val_end = int(n * 0.9)
+    
+    X_train, y_train = X_1step[:train_end], y_1step[:train_end]
+    X_val, y_val = X_1step[train_end:val_end], y_1step[train_end:val_end]
+    X_test, y_test = X_1step[val_end:], y_1step[val_end:]
+    
+    print(f"train: {len(X_train)}, val: {len(X_val)}, test: {len(X_test)}")
+    
+    best_val_r2, best_model = float("-inf"), None
+    for n_est in [100, 200]:
+        for max_depth in [2, 3, 4]:
+            for lr in [0.05, 0.1]:
+                model = GradientBoostingRegressor(
+                    n_estimators=n_est, max_depth=max_depth,
+                    learning_rate=lr, min_samples_leaf=3,
+                    subsample=0.8, random_state=SEED
+                )
+                model.fit(X_train, y_train)
+                val_r2 = r2_score(y_val, model.predict(X_val))
+                if val_r2 > best_val_r2:
+                    best_val_r2 = val_r2
+                    best_model = model
+    
+    test_r2 = r2_score(y_test, best_model.predict(X_test))
+    test_mse = float(np.mean((y_test - best_model.predict(X_test)) ** 2))
+    test_rmse = float(np.sqrt(test_mse))
+    
+    print(f"\n一步预测结果:")
+    print(f"val_R2:  {best_val_r2:.4f}")
+    print(f"test_R2: {test_r2:.4f}")
+    print(f"test_MSE: {test_mse:.4f}")
+    print(f"test_RMSE: {test_rmse:.4f}")
+    
+    print("\n=== 特征重要性 (Top 15) ===")
+    importances = pd.DataFrame({
+        'feature': feature_cols_1step,
+        'importance': best_model.feature_importances_
+    }).sort_values('importance', ascending=False)
+    print(importances.head(15).to_string(index=False))
+    
+    print("\n=== 多步预测 (递归) ===")
+    df_multi = df.copy()
+    for lag in [1, 2, 3]:
+        df_multi[f'lag{lag}'] = df_multi[TARGET].shift(lag)
+    
+    for window in [6, 12, 24]:
+        df_multi[f'roll_mean{window}'] = df_multi[TARGET].shift(1).rolling(window).mean()
+    
+    feature_cols_multi = (
+        [f'lag{lag}' for lag in [1, 2, 3]] +
+        [f'roll_mean{w}' for w in [6, 12, 24]] +
+        proc_cols
     )
-
-    model = create_model().to(device)
-    emb, rmean, rstd = get_embeddings(model, data, device)
-    n_channels, n_patches, d_model = emb.shape[1], emb.shape[2], emb.shape[3]
-    horizon = data["pre"][1].shape[2]
-
-    fold_bounds = []
-    for ftr, fva in data["folds"]:
-        fold_bounds.append((len(ftr[0]), len(ftr[0]) + len(fva[0])))
-    fw = np.array(data["fold_weights"], dtype=float)
-    fw = fw / fw.sum()
-    print(f"fold val blocks: {fold_bounds} fold_weights={['%.2f' % w for w in fw]}", flush=True)
-
-    y_all = data["pre"][1][:, target_idx, :].double().numpy()
-    m_all = rmean[:, target_idx, :].double().numpy()
-    s_all = rstd[:, target_idx, :].double().numpy()
-    y_norm = (y_all - m_all) / s_all
-
-    def seg_pool(num_segments):
-        e = emb.reshape(n_pre, n_channels, num_segments, n_patches // num_segments, d_model)
-        return e.mean(dim=3).reshape(n_pre, -1).double().numpy()
-
-    def fit_fold(X, tr_idx, va_idx, alpha):
-        X_tr, X_va = X[tr_idx], X[va_idx]
-        y_tr = y_norm[tr_idx]
-        xm = X_tr.mean(axis=0, keepdims=True)
-        xs = X_tr.std(axis=0, keepdims=True) + 1e-8
-        ym = y_tr.mean(axis=0, keepdims=True)
-        Xc = (X_tr - xm) / xs
-        Yc = y_tr - ym
-        n = len(Xc)
-        K = Xc @ Xc.T
-        Kv = ((X_va - xm) / xs) @ Xc.T
-        A = np.linalg.solve(K + alpha * np.eye(n), Yc)
-        for _ in range(2):
-            rms = np.sqrt(np.mean((Yc - K @ A) ** 2, axis=1))
-            scale = 1.345 * np.median(rms) + 1e-8
-            w = np.minimum(1.0, scale / rms)
-            sw = np.sqrt(w)
-            Kw = sw[:, None] * K * sw[None, :]
-            A = sw[:, None] * np.linalg.solve(Kw + alpha * np.eye(n), sw[:, None] * Yc)
-        p = Kv @ A + ym
-        return p
-
-    t_std = float(data["std"][target_idx])
-    t_mean = float(data["mean"][target_idx])
-
-    def fold_metrics(va_idx, p):
-        p_out = (p * s_all[va_idx] + m_all[va_idx]) * t_std + t_mean
-        y_out = y_all[va_idx] * t_std + t_mean
-        return regression_metrics(y_out, p_out)
-
-    train_start = time.time()
-    num_steps = 0
-    results = {}
-    for num_segments in SEGMENT_CHOICES:
-        X = seg_pool(num_segments)
-        for alpha in RIDGE_ALPHAS:
-            fold_preds = []
-            for v_lo, v_hi in fold_bounds:
-                tr_idx = np.arange(0, v_lo)
-                va_idx = np.arange(v_lo, v_hi)
-                p = fit_fold(X, tr_idx, va_idx, alpha)
-                fold_preds.append(p)
-                num_steps += 1
-            results[(num_segments, alpha)] = fold_preds
-
-    def score_segment(num_segments, alpha_per_h):
-        fold_r2, fold_m = [], []
-        for f, (v_lo, v_hi) in enumerate(fold_bounds):
-            va_idx = np.arange(v_lo, v_hi)
-            p = np.zeros((len(va_idx), horizon))
-            for h in range(horizon):
-                p[:, h] = results[(num_segments, alpha_per_h[h])][f][:, h]
-            fm = fold_metrics(va_idx, p)
-            fold_r2.append(fm["R2"])
-            fold_m.append(fm)
-        return fold_r2, fold_m
-
-    best_val_r2, best = float("-inf"), None
-    for num_segments in SEGMENT_CHOICES:
-        mse_h = np.zeros((len(RIDGE_ALPHAS), horizon))
-        for ai, alpha in enumerate(RIDGE_ALPHAS):
-            for f, (v_lo, v_hi) in enumerate(fold_bounds):
-                va_idx = np.arange(v_lo, v_hi)
-                p = results[(num_segments, alpha)][f]
-                p_out = (p * s_all[va_idx] + m_all[va_idx]) * t_std + t_mean
-                y_out = y_all[va_idx] * t_std + t_mean
-                mse_h[ai] += fw[f] * np.mean((y_out - p_out) ** 2, axis=0)
-        alpha_per_h = [RIDGE_ALPHAS[i] for i in np.argmin(mse_h, axis=0)]
-        fold_r2, fold_m = score_segment(num_segments, alpha_per_h)
-        mean_r2 = float(np.sum(fw * np.array(fold_r2)))
-        print(
-            f"segments={num_segments} per-h alpha fold_r2={['%.4f' % r for r in fold_r2]} "
-            f"mean={mean_r2:.4f}",
-            flush=True,
-        )
-        if mean_r2 > best_val_r2:
-            best_val_r2 = mean_r2
-            best = (num_segments, alpha_per_h, fold_r2, fold_m)
-
-    best_segments, best_alpha_per_h, best_fold_r2, best_fold_m = best
-    best_val_mse = float(np.mean([m["MSE"] for m in best_fold_m]))
-    best_val_rmse = float(np.mean([m["RMSE"] for m in best_fold_m]))
-    training_seconds = time.time() - train_start
-    print(
-        f"selected segments={best_segments} cv_r2={best_val_r2:.4f}",
-        flush=True,
+    
+    df_multi = df_multi.dropna()
+    
+    X_multi = df_multi[feature_cols_multi].values.astype(float)
+    y_multi = df_multi[TARGET].values
+    
+    n = len(X_multi)
+    train_end = int(n * 0.8)
+    val_end = int(n * 0.9)
+    
+    X_train_m, y_train_m = X_multi[:train_end], y_multi[:train_end]
+    X_val_m, y_val_m = X_multi[train_end:val_end], y_multi[train_end:val_end]
+    X_test_m, y_test_m = X_multi[val_end:], y_multi[val_end:]
+    
+    model_m = GradientBoostingRegressor(
+        n_estimators=200, max_depth=3,
+        learning_rate=0.1, min_samples_leaf=3,
+        subsample=0.8, random_state=SEED
     )
-
-    X = seg_pool(best_segments)
-    xm = X.mean(axis=0, keepdims=True)
-    xs = X.std(axis=0, keepdims=True) + 1e-8
-    ym = y_norm.mean(axis=0, keepdims=True)
-    Xc = (X - xm) / xs
-    Yc = y_norm - ym
-    rng = np.random.default_rng(SEED)
-    n = len(Xc)
-    w_rec = np.exp(-(n - 1 - np.arange(n)) / RECENCY_TAU)
-    w_rec *= n / w_rec.sum()
-    A_bag = np.zeros((n, horizon))
-    K_full = Xc @ Xc.T
-    for h in range(horizon):
-        alpha_h = best_alpha_per_h[h]
-        Yc_h = Yc[:, h]
-        A = np.linalg.solve(K_full + alpha_h * np.eye(n), Yc_h)
-        for _ in range(2):
-            rms = np.abs(Yc_h - K_full @ A)
-            scale = 1.345 * np.median(rms) + 1e-8
-            w = w_rec * np.minimum(1.0, scale / rms)
-            sw = np.sqrt(w)
-            Kw = sw[:, None] * K_full * sw[None, :]
-            A = sw * np.linalg.solve(Kw + alpha_h * np.eye(n), sw * Yc_h)
-        for _ in range(N_BAGS):
-            idx = rng.integers(0, n, n)
-            Kb = Kw[np.ix_(idx, idx)] + alpha_h * np.eye(n)
-            A_b = np.linalg.solve(Kb, (sw * Yc_h)[idx])
-            np.add.at(A_bag[:, h], idx, sw[idx] * A_b)
-        num_steps += N_BAGS
-    A_bag /= N_BAGS
-    beta = (Xc.T @ A_bag).T
-    beta[:, xs.flatten() < 5e-2] = 0.0
-    b = ym.flatten()
-
-    k = n_patches // best_segments
-    w_seg = torch.from_numpy(beta).float().reshape(horizon, n_channels, best_segments, d_model)
-    w_flat = w_seg.repeat_interleave(k, dim=2).reshape(horizon, -1) / k
-    xm_s = torch.from_numpy(xm).float().reshape(n_channels, best_segments, d_model)
-    xs_s = torch.from_numpy(xs).float().reshape(n_channels, best_segments, d_model)
-    with torch.no_grad():
-        model.head.linear.weight.copy_(w_flat)
-        model.head.linear.bias.copy_(torch.from_numpy(b).float())
-        model.head.feat_mean.copy_(
-            xm_s.repeat_interleave(k, dim=1).reshape(-1)
-        )
-        model.head.feat_std.copy_(
-            xs_s.repeat_interleave(k, dim=1).reshape(-1)
-        )
-    print("loaded bagged ridge head into CrossChannelHead", flush=True)
-
-    save_checkpoint(model, {"R2": best_val_r2, "folds": best_fold_r2})
-
-    print("---")
-    print(f"val_r2:           {best_val_r2:.6f}")
-    print(f"val_mse:          {best_val_mse:.6f}")
-    print(f"val_rmse:         {best_val_rmse:.6f}")
-    print(f"val_r2_folds:     {['%.6f' % r for r in best_fold_r2]}")
-    print(f"training_seconds: {training_seconds:.1f}")
-    print(f"total_seconds:    {time.time() - t_start:.1f}")
-    print(f"num_steps:        {num_steps}")
-    print(f"model_name:       {MODEL_NAME}")
+    model_m.fit(X_train_m, y_train_m)
+    
+    val_r2_m = r2_score(y_val_m, model_m.predict(X_val_m))
+    test_r2_m = r2_score(y_test_m, model_m.predict(X_test_m))
+    
+    print(f"一步模型多步预测:")
+    print(f"val_R2:  {val_r2_m:.4f}")
+    print(f"test_R2: {test_r2_m:.4f}")
+    
+    with open(os.path.join(RESULTS_DIR, 'gbdt_metrics.json'), 'w') as f:
+        json.dump({
+            'model': 'GradientBoostingRegressor',
+            'one_step': {
+                'val_r2': float(best_val_r2),
+                'test_r2': float(test_r2),
+                'test_mse': test_mse,
+                'test_rmse': test_rmse,
+            },
+            'multi_step': {
+                'val_r2': float(val_r2_m),
+                'test_r2': float(test_r2_m),
+            },
+            'n_features': len(feature_cols_1step),
+            'training_seconds': time.time() - t_start,
+        }, f, indent=2, ensure_ascii=False)
+    
+    importances.to_csv(os.path.join(RESULTS_DIR, 'feature_importances.csv'), index=False)
+    
+    print(f"\nresults saved to {RESULTS_DIR}/")
+    print(f"total time: {time.time() - t_start:.1f}s")
 
 
 if __name__ == "__main__":
