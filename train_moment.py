@@ -31,8 +31,9 @@ EXOG_DIM = (N_CHANNELS - 1) * 2                       # last value + mean6 per p
 POOL_OUT = 64                                         # per-block pooled dim; 3 blocks -> 192
 MOM_DIM = 3 * POOL_OUT                                # pooled MOMENT residual branch
 LEAD_NAMES = ["C5下料管温度", "窑尾喂煤量", "C1出口温度", "窑头喂煤量"]
-LEAD_LAGS = [5, 4, 3, 5]                              # mechanism lag (kiln residence/heat-transfer ~hours)
-LEAD_DIM = 2 * len(LEAD_NAMES)                        # lag-k value + mean(t-4..t-6) per var = 8
+LEAD_K = 5                                             # single global lead lag (h); scanned in main over {4,5,6}
+LEAD_DIM = 2 * len(LEAD_NAMES)                        # lag value + mean(t-K..t-(K+2)) per var = 8
+SKIP_POOL = os.environ.get("SKIP_POOL", "1") != "0"   # pooled-MOM rejected by val; skip to avoid re-encoding
 HEAD_IN = AR_DIM + EXOG_DIM + LEAD_DIM + MOM_DIM
 
 _LEAD_IDX = None
@@ -82,18 +83,21 @@ def exog_from_X(X, ti, win=6):
     return torch.cat([last, mean], dim=1)
 
 
-def lead_from_X(X, ti):
-    """(B, C, 512) standardized input -> (B, 8) mechanism-lagged leading summary (P1-12).
+def lead_from_X(X, ti, K=None):
+    """(B, C, 512) standardized input -> (B, 2*|vars|) mechanism-lagged leading summary (P1-12).
 
     For each kiln variable (C5下料管温度 / 窑尾喂煤量 / C1出口温度 / 窑头喂煤量) we take
-    (a) its value `lag` hours before the forecast origin and (b) its mean over t-4..t-6,
-    capturing the ~5-6h material-residence / heat-transfer lead found by cross-correlation.
+    (a) its value K hours before the forecast origin and (b) its mean over t-K..t-(K+2),
+    capturing the material-residence / heat-transfer lead found by cross-correlation.
+    A single global K keeps the DOF low.
     """
+    if K is None:
+        K = LEAD_K
     idx = _lead_idx()
     cols = []
-    for ci, k in zip(idx, LEAD_LAGS):
-        cols.append(X[:, ci, -k])                      # value at t-k
-        cols.append(X[:, ci, -6:-3].mean(dim=1))       # mean(t-4..t-6)
+    for ci in idx:
+        cols.append(X[:, ci, -K])                      # value at t-K
+        cols.append(X[:, ci, -K - 2:-K + 1].mean(dim=1))  # mean(t-K..t-(K+2))
     return torch.stack(cols, dim=1)
 
 
@@ -259,38 +263,63 @@ def main():
     te = int(len(orig) * 0.8); ve = int(len(orig) * 0.9)
     train_rows, val_rows, test_rows = orig[:te], orig[te:ve], orig[ve:]
 
-    # ---- pooled-MOMENT features: reuse cache for s<554, live-encode s>=554 (budget-capped) ----
-    model = create_model().to(device)
-    cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}_pre.npz")
-    pool_cached = pool_from_emb(torch.from_numpy(np.load(cache)["emb"]), ti, POOL_OUT).double()  # (554, MOM_DIM)
-    pool_full = np.empty((len(s), MOM_DIM), dtype=np.float64)
-    in_cache = s < 554
-    pool_full[in_cache] = pool_cached[s[in_cache]].numpy()
-    miss = ~in_cache
-    if miss.sum() > 0 and (time.time() - t_start) < TIME_BUDGET_SECONDS * 0.7:
-        t_enc = time.time()
-        xwin = torch.from_numpy(np.stack([Xstd[r - 512:r] for r in rows[miss]])).permute(0, 2, 1).float()
-        emb = extract_embeddings(model, (xwin, torch.zeros(xwin.shape[0], N_CHANNELS, HORIZON)), device)
-        pool_full[miss] = pool_from_emb(emb, ti, POOL_OUT).double().numpy()
-        print(f"[live-encode] {miss.sum()} windows beyond cache in {time.time()-t_enc:.1f}s", flush=True)
-    else:
-        print(f"[live-encode] skipped ({miss.sum()} missing, budget budget)", flush=True)
-
-    # ---- feature matrix (order == build_model_features) in standardized space ----
+    # ---- feature base segments (standardized space) ----
     Xw = torch.from_numpy(np.stack([Xstd[r - 512:r] for r in rows])).permute(0, 2, 1).double()
-    F = np.concatenate([ar_from_hist(Xw[:, ti, :]).numpy(), exog_from_X(Xw, ti).numpy(),
-                        lead_from_X(Xw, ti).numpy(), pool_full], axis=1)
-    assert F.shape[1] == HEAD_IN, f"feature dim {F.shape[1]} != HEAD_IN {HEAD_IN}"
+    F_ar = ar_from_hist(Xw[:, ti, :]).numpy()          # (n_r, AR_DIM)
+    F_ex = exog_from_X(Xw, ti).numpy()                 # (n_r, EXOG_DIM)
+    if SKIP_POOL:
+        pool_full = np.zeros((len(rows), MOM_DIM), dtype=np.float64)
+        print("[pool] SKIP_POOL=1: pooled-MOMENT omitted (rejected by val; no encoder cost)", flush=True)
+    else:
+        model = create_model().to(device)
+        cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}_pre.npz")
+        pool_cached = pool_from_emb(torch.from_numpy(np.load(cache)["emb"]), ti, POOL_OUT).double()
+        pool_full = np.empty((len(s), MOM_DIM), dtype=np.float64)
+        in_cache = s < 554
+        pool_full[in_cache] = pool_cached[s[in_cache]].numpy()
+        miss = ~in_cache
+        if miss.sum() > 0 and (time.time() - t_start) < TIME_BUDGET_SECONDS * 0.7:
+            t_enc = time.time()
+            xwin = torch.from_numpy(np.stack([Xstd[r - 512:r] for r in rows[miss]])).permute(0, 2, 1).float()
+            emb = extract_embeddings(model, (xwin, torch.zeros(xwin.shape[0], N_CHANNELS, HORIZON)), device)
+            pool_full[miss] = pool_from_emb(emb, ti, POOL_OUT).double().numpy()
+            print(f"[live-encode] {miss.sum()} windows beyond cache in {time.time()-t_enc:.1f}s", flush=True)
+
     # one-step target in standardized space (R2 is affine-invariant -> equals raw R2)
     y1 = (vals[rows, ti] - mean[ti]) / std[ti]
 
     tr = np.isin(rows, train_rows) & (rows >= 512)
     va = np.isin(rows, val_rows)
     te_ = np.isin(rows, test_rows)
+    print(f"[one-step] train={tr.sum()} val={va.sum()} test={te_.sum()} (rows r>=512)", flush=True)
+
+    # ---- Direction 1: LEAD lag-window scan (K in {4,5,6}), select K by VAL only ----
+    LAMS = [30, 100, 300, 1000, 3000, 10000]
+    lo_t, hi_t = float(y1[tr].min()), float(y1[tr].max())
+    lead_best, lead_K = None, LEAD_K
+    if SKIP_POOL:
+        print(f"\n[LEAD scan] clip-val on AR+exog+LEAD (K=4..6):", flush=True)
+        for K in [4, 5, 6]:
+            Fld = lead_from_X(Xw, ti, K).numpy()
+            Fc = np.concatenate([F_ar, F_ex, Fld], axis=1)
+            Ftr_, Fva_ = Fc[tr], Fc[va]
+            vb = None
+            for lam in LAMS:
+                W, mu, sd = ridge_fit(Ftr_, y1[tr][:, None], lam)
+                pv = (np.c_[(Fva_ - mu) / sd, np.ones(len(Fva_))] @ W)[:, 0]
+                vc = r2_score(y1[va], np.clip(pv, lo_t, hi_t))
+                if vb is None or vc > vb:
+                    vb = vc
+            print(f"  K={K}: clip-val={vb:.4f}", flush=True)
+            if lead_best is None or vb > lead_best:
+                lead_best, lead_K = vb, K
+        print(f"  -> best LEAD lag K={lead_K} (clip-val={lead_best:.4f})", flush=True)
+
+    F = np.concatenate([F_ar, F_ex, lead_from_X(Xw, ti, lead_K).numpy(), pool_full], axis=1)
+    assert F.shape[1] == HEAD_IN, f"feature dim {F.shape[1]} != HEAD_IN {HEAD_IN}"
     Ftr, ytr = F[tr], y1[tr]
     Fva, yva = F[va], y1[va]
     Fte, yte = F[te_], y1[te_]
-    print(f"[one-step] train={tr.sum()} val={va.sum()} test={te_.sum()} (rows r>=512)", flush=True)
 
     # ---- structural ablation (P1/P2): AR / +exog / +LEAD / +pooled-MOM, selected by VAL only ----
     SEG = {"AR": (0, AR_DIM), "EX": (AR_DIM, AR_DIM + EXOG_DIM),
