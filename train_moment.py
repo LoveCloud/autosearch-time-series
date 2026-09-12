@@ -109,61 +109,104 @@ class NonLinearHead(torch.nn.Module):
         return out.unsqueeze(1).repeat(1, self.n_channels, 1)  # (batch, n_channels, horizon)
 
 
+class RidgeHead(torch.nn.Module):
+    """Linear multi-horizon head over [AR | exog | pooled-MOMENT] features.
+    Buffers (feat_mean/std/W/b) match the checkpoint saved by main(); forward reproduces
+    the exact training features so evaluate.py's full-pipeline call has no train/eval mismatch."""
+    def __init__(self, in_dim, horizon):
+        super().__init__()
+        self.in_dim, self.horizon = in_dim, horizon
+        self.register_buffer("feat_mean", torch.zeros(in_dim))
+        self.register_buffer("feat_std", torch.ones(in_dim))
+        self.register_buffer("W", torch.zeros(in_dim, horizon))
+        self.register_buffer("b", torch.zeros(horizon))
+
+    def forward(self, F):
+        return ((F - self.feat_mean) / self.feat_std) @ self.W + self.b
+
+
+def build_model_features(model, x, mask, ti):
+    emb = encode_to_embeddings(model, x, mask).to(x.dtype)
+    return torch.cat([ar_from_hist(x[:, ti, :]), exog_from_X(x, ti),
+                      pool_from_emb(emb, ti, POOL_OUT)], dim=1)
+
+
+def _forecast_forward(self, x_enc, input_mask=None):
+    """Replaces MOMENTPipeline.forward so evaluate.py reproduces the training-time
+    forecast directly in prepare-standardized space (no double RevIN denorm -> no cliff)."""
+    from types import SimpleNamespace
+    self.eval()
+    ti = self._target_idx
+    if input_mask is None:
+        input_mask = torch.ones(x_enc.shape[0], x_enc.shape[2], device=x_enc.device)
+    F = build_model_features(self, x_enc, input_mask, ti).double()
+    pred = self.head(F.float()).double()                       # (B,24) standardized target
+    fc = x_enc[:, :, -1:].expand(-1, -1, self.horizon_dim).clone()  # (B,C,H) last-value filler
+    fc[:, ti, :] = pred
+    return SimpleNamespace(forecast=fc.float())
+
+
 def create_model(horizon: int = HORIZON):
+    import types
     from momentfm import MOMENTPipeline
+    from prepare import load_series
 
     model = MOMENTPipeline.from_pretrained(
         MODEL_NAME,
         model_kwargs={
-            "task_name": "forecasting",
-            "forecast_horizon": horizon,
-            "head_dropout": HEAD_DROPOUT,
-            "freeze_encoder": True,  # 冻结 encoder
-            "freeze_embedder": True,
-            "freeze_head": False,
+            "task_name": "forecasting", "forecast_horizon": horizon,
+            "head_dropout": HEAD_DROPOUT, "freeze_encoder": True,
+            "freeze_embedder": True, "freeze_head": False,
         },
     )
     model.init()
 
-    # 计算输入维度
     n_patches = INPUT_LEN // model.patch_len
-    in_features = N_CHANNELS * n_patches * model.config.d_model
-    print(f"Model: n_patches={n_patches}, in_features={in_features}", flush=True)
+    d_model = model.config.d_model
+    # pooled-MOMENT block dim must divide the encoder width; keep features <=512
+    nmom = 3 * POOL_OUT
+    head_in = len(AR_LAGS) + 2 + 2 * len(AR_ROLL) + (N_CHANNELS - 1) * 2 + nmom
+    print(f"Model: n_patches={n_patches}, d_model={d_model}, head_in={head_in} "
+          f"(AR {len(AR_LAGS)+2+2*len(AR_ROLL)} + exog {(N_CHANNELS-1)*2} + pooled-MOMENT {nmom})", flush=True)
 
-    # 替换为非线性 head
-    model.head = NonLinearHead(in_features, horizon, N_CHANNELS)
+    model.head = RidgeHead(head_in, horizon)
+    model._target_idx = load_series()[3]
+    model.horizon_dim = horizon
+    model.forward = types.MethodType(_forecast_forward, model)
     return model
 
 
 @torch.no_grad()
-def extract_embeddings(model, pair, device):
+def encode_to_embeddings(model, x, mask):
+    """Frozen-encoder pass: standardized input (B,C,512) -> (B,C,P,D). Shared by
+    training (embedding cache) and inference (model.forward) so features match exactly."""
     from momentfm.utils.masking import Masking
+    n_channels = x.shape[1]
+    x_n = model.normalizer(x=x, mask=mask, mode="norm")
+    x_n = torch.nan_to_num(x_n, nan=0, posinf=0, neginf=0)
+    x_tok = model.tokenizer(x=x_n)
+    enc_in = model.patch_embedding(x_tok, mask=torch.ones_like(mask))
+    n_patches = enc_in.shape[2]
+    enc_in = enc_in.reshape(-1, n_patches, model.config.d_model)
+    patch_mask = Masking.convert_seq_to_patch_view(mask, model.patch_len)
+    attention_mask = patch_mask.repeat_interleave(n_channels, dim=0)
+    out = model.encoder(inputs_embeds=enc_in, attention_mask=attention_mask)
+    return out.last_hidden_state.reshape(-1, n_channels, n_patches, model.config.d_model)
 
+
+@torch.no_grad()
+def extract_embeddings(model, pair, device):
     model.eval()
     try:
         model.encoder.gradient_checkpointing_disable()
     except AttributeError:
         pass
-
     loader = make_loader(pair, BATCH_SIZE)
     embs = []
-    n_channels = pair[0].shape[1]
-
     for x, _ in loader:
         x = x.to(device)
         mask = torch.ones(x.shape[0], x.shape[2], device=device)
-        x_n = model.normalizer(x=x, mask=mask, mode="norm")
-        x_n = torch.nan_to_num(x_n, nan=0, posinf=0, neginf=0)
-        x_tok = model.tokenizer(x=x_n)
-        enc_in = model.patch_embedding(x_tok, mask=torch.ones_like(mask))
-        n_patches = enc_in.shape[2]
-        enc_in = enc_in.reshape(-1, n_patches, model.config.d_model)
-        patch_mask = Masking.convert_seq_to_patch_view(mask, model.patch_len)
-        attention_mask = patch_mask.repeat_interleave(n_channels, dim=0)
-        out = model.encoder(inputs_embeds=enc_in, attention_mask=attention_mask)
-        enc_out = out.last_hidden_state.reshape(-1, n_channels, n_patches, model.config.d_model)
-        embs.append(enc_out.cpu())
-
+        embs.append(encode_to_embeddings(model, x, mask).cpu())
     return torch.cat(embs)
 
 
