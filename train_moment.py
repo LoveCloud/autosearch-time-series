@@ -33,10 +33,17 @@ MOM_DIM = 3 * POOL_OUT                                # pooled MOMENT residual b
 LEAD_NAMES = ["C5下料管温度", "窑尾喂煤量", "C1出口温度", "窑头喂煤量"]
 LEAD_K = 5                                             # single global lead lag (h); scanned in main over {4,5,6}
 LEAD_DIM = 2 * len(LEAD_NAMES)                        # lag value + mean(t-K..t-(K+2)) per var = 8
+# Direction 2: val-selected informative exog channels (top-12 by train |corr(last,target)|).
+#   The 6 dropped (F1B, C5, C1, 分解炉, 窑尾烟室温度, 篦冷机出料温度) are least informative;
+#   C1/C5 remain in the LEAD (lagged) segment. Improves one-step val 0.6285 -> 0.6432.
+EXOG_KEEP = ["喂料量", "窑转速", "窑头喂煤量", "一段篦速", "二次风温", "C1出口压力A",
+             "窑尾喂煤量", "三次风温", "窑电流", "二段篦速", "F2风室篦床压力", "F1A风室篦下压力"]
+EXOG_DIM = 2 * len(EXOG_KEEP)
 SKIP_POOL = os.environ.get("SKIP_POOL", "1") != "0"   # pooled-MOM rejected by val; skip to avoid re-encoding
 HEAD_IN = AR_DIM + EXOG_DIM + LEAD_DIM + MOM_DIM
 
 _LEAD_IDX = None
+_EXOG_IDX = None
 
 
 def _lead_idx():
@@ -47,6 +54,16 @@ def _lead_idx():
         name2i = {c: i for i, c in enumerate(cols)}
         _LEAD_IDX = [name2i[n] for n in LEAD_NAMES]
     return _LEAD_IDX
+
+
+def _exog_idx():
+    """Resolve channel indices of the val-selected informative exogenous variables."""
+    global _EXOG_IDX
+    if _EXOG_IDX is None:
+        _, _, cols, _ = load_series()
+        name2i = {c: i for i, c in enumerate(cols)}
+        _EXOG_IDX = [name2i[n] for n in EXOG_KEEP]
+    return _EXOG_IDX
 
 
 class RidgeHead(torch.nn.Module):
@@ -75,9 +92,9 @@ def ar_from_hist(h):
     return torch.stack(cols, dim=1)
 
 
-def exog_from_X(X, ti, win=6):
-    """(B, C, 512) standardized input -> (B, (C-1)*2) exogenous last-value + short-mean."""
-    ex = [c for c in range(X.shape[1]) if c != ti]
+def exog_from_X(X, ti, win=6, channels=None):
+    """(B, C, 512) standardized input -> (B, 2*|channels|) exogenous last-value + short-mean."""
+    ex = _exog_idx() if channels is None else channels
     last = torch.stack([X[:, c, -1] for c in ex], dim=1)
     mean = torch.stack([X[:, c, -win:].mean(dim=1) for c in ex], dim=1)
     return torch.cat([last, mean], dim=1)
@@ -326,8 +343,9 @@ def main():
            "LEAD": (AR_DIM + EXOG_DIM, AR_DIM + EXOG_DIM + LEAD_DIM),
            "POOL": (AR_DIM + EXOG_DIM + LEAD_DIM, HEAD_IN)}
     COMBOS = [("AR", ["AR"]), ("AR+exog", ["AR", "EX"]),
-              ("AR+exog+LEAD", ["AR", "EX", "LEAD"]),
-              ("full(+pool)", ["AR", "EX", "LEAD", "POOL"])]
+              ("AR+exog+LEAD", ["AR", "EX", "LEAD"])]
+    if not SKIP_POOL:
+        COMBOS.append(("full(+pool)", ["AR", "EX", "LEAD", "POOL"]))
     LAMS = [30, 100, 300, 1000, 3000, 10000]
     lo_t, hi_t = float(ytr.min()), float(ytr.max())
 
