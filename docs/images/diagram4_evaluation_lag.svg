@@ -1,0 +1,52 @@
+<svg viewBox="0 0 680 360" width="680" height="360" xmlns="http://www.w3.org/2000/svg">
+  <title>评估指标与滞后根治机制</title>
+  <desc>重构评估指标体系与根治预测滞后的三大机制</desc>
+  <defs>
+    <marker id="arrow4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <text x="340" y="25" text-anchor="middle" font-size="15" font-weight="500" fill="#2C2C2A" font-family="SimHei, Arial Unicode MS, sans-serif">评估体系与滞后根治机制</text>
+
+  <rect x="40" y="50" width="600" height="90" rx="12" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+  <text x="340" y="68" text-anchor="middle" font-size="13" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">重构评估指标体系</text>
+
+  <rect x="60" y="80" width="180" height="44" rx="8" fill="#FFFFFF" stroke="#378ADD" stroke-width="0.5"/>
+  <text x="150" y="96" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">DTW Error</text>
+  <text x="150" y="114" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">动态时间规整误差</text>
+
+  <rect x="250" y="80" width="180" height="44" rx="8" fill="#FFFFFF" stroke="#378ADD" stroke-width="0.5"/>
+  <text x="340" y="96" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">方向准确率 DA</text>
+  <text x="340" y="114" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">趋势斜率同号比率</text>
+
+  <rect x="440" y="80" width="180" height="44" rx="8" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="530" y="96" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">拐点时滞 Lag-Time</text>
+  <text x="530" y="114" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">核心指标</text>
+
+  <line x1="340" y1="140" x2="340" y2="153" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow4)"/>
+
+  <rect x="40" y="155" width="600" height="185" rx="12" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="340" y="173" text-anchor="middle" font-size="13" font-weight="500" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">根治预测滞后: 三大机制</text>
+
+  <rect x="60" y="185" width="175" height="145" rx="8" fill="#FFFFFF" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="147" y="200" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">机制 A: 空间换时间</text>
+  <text x="147" y="222" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">前馈边界测点注入</text>
+  <text x="147" y="242" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">一级旋风筒 290~330°C</text>
+  <text x="147" y="262" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">五级旋风筒 850~900°C</text>
+  <text x="147" y="282" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">构建 15~30min 前馈窗</text>
+
+  <rect x="250" y="185" width="175" height="145" rx="8" fill="#FFFFFF" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="337" y="200" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">机制 B: 导数惩罚项</text>
+  <text x="337" y="222" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">加权损失函数设计</text>
+  <text x="337" y="242" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">MAE + 斜率偏差平方和</text>
+  <text x="337" y="262" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">惩罚预测与实测斜率差</text>
+  <text x="337" y="282" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">拐点极速响应, 消除滞后</text>
+
+  <rect x="440" y="185" width="175" height="145" rx="8" fill="#FFFFFF" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="527" y="200" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">机制 C: MV 计划硬注入</text>
+  <text x="527" y="222" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">解码阶段注入未来计划</text>
+  <text x="527" y="242" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">已知未来加煤动作</text>
+  <text x="527" y="262" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">预测曲线提前偏转</text>
+  <text x="527" y="282" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">前瞻性驱动波形</text>
+</svg>

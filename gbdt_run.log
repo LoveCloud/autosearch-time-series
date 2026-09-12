@@ -1,0 +1,39 @@
+loading data...
+total samples: 1211
+process features: 18
+
+=== 一步预测 (t -> t+1) ===
+samples after features: 1163
+train: 930, val: 116, test: 117
+
+一步预测结果:
+val_R2:  0.6060
+test_R2: 0.5562
+test_MSE: 0.0647
+test_RMSE: 0.2543
+
+=== 特征重要性 (Top 15) ===
+    feature  importance
+       lag1    0.552905
+       二次风温    0.066860
+        窑电流    0.046693
+      窑尾喂煤量    0.044489
+        窑转速    0.042756
+     C1出口温度    0.041602
+      窑头喂煤量    0.022802
+       三次风温    0.020184
+       二段篦速    0.017914
+     窑尾烟室温度    0.014774
+ roll_mean6    0.013928
+       一段篦速    0.013119
+roll_mean24    0.008691
+roll_mean48    0.008027
+  F1A风室篦下压力    0.007398
+
+=== 多步预测 (递归) ===
+一步模型多步预测:
+val_R2:  0.4941
+test_R2: 0.6182
+
+results saved to results/
+total time: 8.5s

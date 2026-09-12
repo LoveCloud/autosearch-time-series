@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>time-model-finetune · MOMENT 时序微调架构图</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#121820; --panel2:#0f151c; --line:#26303c;
+    --text:#e6edf3; --muted:#8b949e; --dim:#6e7b8b;
+    --data:#3b82f6; --ro:#f85149; --rw:#3fb950; --art:#9aa7b4; --opt:#f0883e;
+    --val:#d29922;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.5}
+  .wrap{max-width:1500px;margin:0 auto;padding:28px 22px 60px}
+  h1{font-size:24px;margin:0 0 6px;letter-spacing:.4px}
+  h1 .sub{font-size:13px;color:var(--muted);font-weight:400;margin-left:10px}
+  .meta{font-size:12.5px;color:var(--dim);margin-bottom:18px}
+  .meta code{background:#1a222c;border:1px solid var(--line);border-radius:4px;padding:1px 5px;color:#c9d1d9}
+
+  .legend{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 22px}
+  .chip{display:flex;align-items:center;gap:7px;font-size:12.5px;color:#c9d1d9;
+    background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:5px 13px 5px 9px}
+  .dot{width:11px;height:11px;border-radius:3px;flex:none}
+  .d-data{background:rgba(59,130,246,.28);border:1.5px solid var(--data)}
+  .d-ro{background:rgba(248,81,73,.22);border:1.5px solid var(--ro)}
+  .d-rw{background:rgba(63,185,80,.22);border:1.5px solid var(--rw)}
+  .d-art{background:rgba(154,167,180,.22);border:1.5px solid var(--art)}
+  .d-opt{background:rgba(240,136,62,.22);border:1.5px solid var(--opt)}
+  .d-flow{background:transparent;border:0;border-top:2px dashed var(--muted);width:22px;height:0}
+
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:16px 18px 8px;margin:0 0 22px}
+  .panel > h2{font-size:15.5px;margin:2px 0 4px;display:flex;align-items:center;gap:9px}
+  .panel > h2::before{content:"";width:4px;height:16px;border-radius:2px;background:var(--rw)}
+  .panel.ro > h2::before{background:var(--ro)}
+  .panel.opt > h2::before{background:var(--opt)}
+  .panel.data > h2::before{background:var(--data)}
+  .panel .cap{font-size:12.5px;color:var(--muted);margin:0 0 10px}
+  .scroller{overflow-x:auto}
+  svg{display:block;width:100%;height:auto;min-width:1080px}
+
+  /* ---------- SVG 通用 ---------- */
+  .bx{stroke-width:2}
+  .bx.data{fill:#0e1b30;stroke:var(--data)}
+  .bx.ro{fill:#261113;stroke:var(--ro)}
+  .bx.rw{fill:#0d2116;stroke:var(--rw)}
+  .bx.art{fill:#1a2027;stroke:var(--art)}
+  .bx.opt{fill:#25190d;stroke:var(--opt)}
+  .t{font-size:11.5px;fill:#c9d1d9}
+  .t.h{font-size:14.5px;font-weight:700;fill:#e6edf3}
+  .t.h2{font-size:13px;font-weight:700;fill:#e6edf3}
+  .t.m{font-size:11px;fill:var(--muted)}
+  .t.dim{font-size:10.5px;fill:var(--dim)}
+  .t.blue{fill:#79b8ff}
+  .t.red{fill:#ff9a92}
+  .t.green{fill:#7ee787}
+  .t.orange{fill:#ffb877}
+  .t.gray{fill:#b6c2cf}
+  .t.lbl{font-size:11px;fill:var(--muted);paint-order:stroke;stroke:#0b0f14;stroke-width:3.5;stroke-linejoin:round}
+  .sec{font-size:13px;font-weight:600;fill:#e6edf3}
+  .lnk{fill:none;stroke:var(--muted);stroke-width:1.6}
+  .lnk.dash{stroke-dasharray:6 5}
+  .lnk.g{stroke:var(--rw)} .lnk.r{stroke:var(--ro)} .lnk.o{stroke:var(--opt)}
+  .halo{fill:none;stroke:#121820;stroke-width:7;stroke-linecap:round;stroke-linejoin:round}
+  .rule{stroke:var(--line);stroke-width:1}
+
+  /* ---------- HTML 卡片区 ---------- */
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;margin:4px 0 14px}
+  .card{background:var(--panel2);border:1px solid var(--line);border-left-width:4px;
+    border-radius:10px;padding:12px 14px}
+  .card.ro{border-left-color:var(--ro)} .card.rw{border-left-color:var(--rw)}
+  .card.art{border-left-color:var(--art)} .card.data{border-left-color:var(--data)}
+  .card h3{margin:0 0 8px;font-size:13.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .badge{font-size:10.5px;font-weight:700;letter-spacing:.5px;border-radius:5px;padding:2px 7px;border:1px solid}
+  .b-ro{color:#ff9a92;border-color:var(--ro);background:rgba(248,81,73,.14)}
+  .b-rw{color:#7ee787;border-color:var(--rw);background:rgba(63,185,80,.14)}
+  .b-art{color:#c9d1d9;border-color:var(--art);background:rgba(154,167,180,.14)}
+  .b-data{color:#79b8ff;border-color:var(--data);background:rgba(59,130,246,.14)}
+  .card ul{margin:0;padding-left:16px}
+  .card li{font-size:12px;color:#b6c2cf;margin:3px 0}
+  .card li b{color:#e6edf3;font-weight:600}
+  .card p{margin:6px 0 0;font-size:11.5px;color:var(--dim)}
+
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px;margin:10px 0 16px}
+  .stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:11px 13px}
+  .stat .k{font-size:11px;color:var(--muted);letter-spacing:.3px}
+  .stat .v{font-size:19px;font-weight:700;margin:2px 0 1px;font-variant-numeric:tabular-nums}
+  .stat .n{font-size:11px;color:var(--dim)}
+  .stat.blue .v{color:#79b8ff} .stat.orange .v{color:#ffb877}
+  .stat.red .v{color:#ff9a92} .stat.green .v{color:#7ee787} .stat.gray .v{color:#c9d1d9}
+
+  .warn{display:flex;gap:11px;background:rgba(248,81,73,.09);border:1px solid rgba(248,81,73,.45);
+    border-radius:10px;padding:11px 14px;margin:0 0 22px;font-size:12.5px;color:#ffcfcb}
+  .warn b{color:#ff9a92}
+  .warn .ic{color:var(--ro);font-weight:700;font-size:14px;line-height:1.3}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>MOMENT 时序微调框架图<span class="sub">time-model-finetune · 水泥窑游离氧化钙（f-CaO）预测</span></h1>
+  <div class="meta">
+    事实依据：<code>docs/架构梳理与优化建议.md</code> · <code>program.md</code> ·
+    <code>prepare.py</code> · <code>train_moment.py</code> · <code>evaluate.py</code> · <code>train.py</code> · <code>anti_lag_loss.py</code>
+  </div>
+
+  <div class="legend">
+    <span class="chip"><i class="dot d-data"></i>数据 / 原始输入</span>
+    <span class="chip"><i class="dot d-ro"></i>只读模块（不可修改）</span>
+    <span class="chip"><i class="dot d-rw"></i>可修改模块（实验区）</span>
+    <span class="chip"><i class="dot d-art"></i>产物 / 检查点 / 指标</span>
+    <span class="chip"><i class="dot d-opt"></i>优化路线</span>
+    <span class="chip"><i class="dot d-flow"></i>依赖 / 读取方向</span>
+  </div>
+
+  <div class="warn">
+    <span class="ic">⚠</span>
+    <div><b>当前主链路存在 CV 泄漏</b>：<code>train_moment.py</code> 用同一组 <code>X_tensor/y_tensor</code>（554 个 pre 样本）训练，
+      又把其中三段当作三折验证集打分——验证标签参与了 <code>backward()</code>。历史 <b>val_r2=0.8752 属虚高</b>，
+      历史 test R²=-1.6614 与“验证高、测试崩”相互印证。Step 1 修复前所有 val 成绩不可用。</div>
+  </div>
+
+  <!-- ==================== 1. 数据流全景 ==================== -->
+  <div class="panel data">
+    <h2>数据流全景：fcao.csv → prepare.py → train_moment.py → evaluate.py</h2>
+    <p class="cap">实线为主训练链路；虚线表示读取 / 复用关系。红框为只读 harness，绿框为可修改代码，灰框为落盘产物。</p>
+    <div class="scroller">
+    <svg viewBox="0 0 1440 600" role="img" aria-label="端到端数据流图">
+      <defs>
+        <marker id="m1g" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path d="M0,0 L9,4.5 L0,9 z" fill="#8b949e"/></marker>
+        <marker id="m1G" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path d="M0,0 L9,4.5 L0,9 z" fill="#3fb950"/></marker>
+        <marker id="m1R" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path d="M0,0 L9,4.5 L0,9 z" fill="#f85149"/></marker>
+      </defs>
+
+      <!-- 数据源 -->
+      <rect class="bx data" x="24" y="110" width="170" height="150" rx="12"/>
+      <text class="t h blue" x="109" y="146" text-anchor="middle">fcao.csv</text>
+      <text class="t m"   x="109" y="172" text-anchor="middle">原始工业时序数据</text>
+      <text class="t"     x="109" y="195" text-anchor="middle">小时级 · 1211 条</text>
+      <text class="t"     x="109" y="216" text-anchor="middle">19 个数值通道</text>
+      <text class="t dim" x="109" y="237" text-anchor="middle">05-01 ~ 08-20 23:00</text>
+
+      <line class="lnk" x1="194" y1="185" x2="232" y2="185" marker-end="url(#m1g)"/>
+
+      <!-- prepare.py -->
+      <rect class="bx ro" x="240" y="60" width="360" height="270" rx="12"/>
+      <text class="t h red" x="420" y="88" text-anchor="middle">prepare.py · 只读 harness</text>
+      <line class="rule" x1="256" y1="100" x2="584" y2="100"/>
+      <text class="t" x="258" y="126">load_series：按 time 排序 + ffill/bfill</text>
+      <text class="t" x="258" y="150">19 通道，target_idx=0「游离氧化钙」</text>
+      <text class="t" x="258" y="174">split_windows / split_folds：滑窗切分</text>
+      <text class="t" x="258" y="198">输入 512 步 → 预测 24 步（每样本）</text>
+      <text class="t" x="258" y="222">standardize：训练区 mean/std 标准化</text>
+      <text class="t" x="258" y="246">fold_weights_by_volatility：波动率倒数</text>
+      <text class="t" x="258" y="270">  加权，平静区制折权重高</text>
+      <text class="t" x="258" y="294">regression_metrics / evaluate_split</text>
+      <text class="t orange" x="258" y="318">INPUT_LEN=512 · HORIZON=24 · 预算 300 s</text>
+
+      <line class="lnk" x1="600" y1="195" x2="654" y2="195" marker-end="url(#m1g)"/>
+
+      <!-- train_moment.py -->
+      <rect class="bx rw" x="660" y="60" width="360" height="270" rx="12"/>
+      <text class="t h green" x="840" y="88" text-anchor="middle">train_moment.py · 实验主战场</text>
+      <text class="t m" x="840" y="106" text-anchor="middle">唯一可修改文件（program.md 约定）</text>
+      <line class="rule" x1="676" y1="116" x2="1004" y2="116"/>
+      <text class="t" x="678" y="140">create_model()：MOMENT-1-base，冻结 encoder</text>
+      <text class="t" x="678" y="164">extract_embeddings()：每样本 933,888 维</text>
+      <text class="t" x="678" y="188">get_embeddings()：emb_*.npz 缓存命中即读</text>
+      <text class="t" x="678" y="212">NonLinearHead：933,888 → 128 → 24</text>
+      <text class="t" x="678" y="236">AntiLagLoss：MSE + 趋势 + timing + 平滑</text>
+      <text class="t" x="678" y="260">3 折加权 val_r2，早停，保存 head</text>
+      <text class="t" x="678" y="284">AdamW 5e-4 · 最多 50 epoch · CPU</text>
+      <text class="t red" x="678" y="312">⚠ 现状：全部 554 样本一起训练再分折打分</text>
+
+      <line class="lnk" x1="1020" y1="195" x2="1064" y2="195" marker-end="url(#m1g)"/>
+
+      <!-- evaluate.py -->
+      <rect class="bx ro" x="1070" y="60" width="310" height="270" rx="12"/>
+      <text class="t h red" x="1225" y="88" text-anchor="middle">evaluate.py · 只读</text>
+      <line class="rule" x1="1086" y1="100" x2="1364" y2="100"/>
+      <text class="t" x="1088" y="126">加载 checkpoints/moment_fcao_head.pt</text>
+      <text class="t" x="1088" y="150">create_model() 重建 MOMENT 结构</text>
+      <text class="t" x="1088" y="174">仅用最后 10% 测试窗口推理</text>
+      <text class="t" x="1088" y="198">  起点 577..675，共 99 个窗口</text>
+      <text class="t" x="1088" y="222">反标准化 → 真实物理量纲指标</text>
+      <text class="t" x="1088" y="246">写 results/metrics.json</text>
+      <text class="t" x="1088" y="270">3 类诊断图表：一步预测 /</text>
+      <text class="t" x="1088" y="294">  24 步样例 / 真实-预测散点</text>
+
+      <!-- 依赖泳道 -->
+      <path class="lnk dash" d="M420,330 V386 H1320 V334" marker-end="url(#m1R)"/>
+      <path class="halo" d="M460,400 V340 H680 V336"/>
+      <path class="lnk g"  d="M460,400 V340 H680 V336" marker-end="url(#m1G)"/>
+      <path class="halo" d="M700,400 V372 H1110 V336"/>
+      <path class="lnk"    d="M700,400 V372 H1110 V336" marker-end="url(#m1g)"/>
+      <path class="halo" d="M149,400 V344 H300 V336"/>
+      <path class="lnk dash r" d="M149,400 V344 H300 V336" marker-end="url(#m1R)"/>
+      <path class="halo" d="M1225,330 V394"/>
+      <line class="lnk" x1="1225" y1="330" x2="1225" y2="394" marker-end="url(#m1g)"/>
+
+      <text class="t lbl" x="470" y="356">固定测试集（最后 10%）<tspan x="470" dy="14">仅 evaluate.py 可读</tspan></text>
+      <text class="t lbl" x="690" y="342">导入 AntiLagLoss</text>
+      <text class="t lbl" x="995" y="364" text-anchor="middle">读取 head 检查点</text>
+      <text class="t lbl" x="1238" y="352">写指标与图表</text>
+      <text class="t lbl" x="158" y="372">复用常量与指标</text>
+
+      <!-- 行2：侧模块与产物 -->
+      <rect class="bx rw" x="24" y="400" width="260" height="150" rx="12"/>
+      <text class="t h2 green" x="38" y="426">train.py · GBDT 基线</text>
+      <text class="t" x="40" y="450">lag[1,2,3,6,12,24] +</text>
+      <text class="t" x="40" y="470">roll_mean/std[6,12,24,48] + 工艺变量</text>
+      <text class="t" x="40" y="490">共 32 特征，网格搜索，训练 ~13 s</text>
+      <text class="t" x="40" y="510">val_r2≈0.606 · test R²≈0.556</text>
+      <text class="t" x="40" y="530">递归多步 test R²≈0.618 · lag1 重要性 0.553</text>
+
+      <rect class="bx rw" x="304" y="400" width="260" height="150" rx="12"/>
+      <text class="t h2 green" x="318" y="426">anti_lag_loss.py</text>
+      <text class="t m" x="318" y="444">可选损失组件</text>
+      <text class="t" x="320" y="466">AntiLagLoss / TrendAwareLoss</text>
+      <text class="t" x="320" y="486">MSE + 方向/幅度趋势 + timing + 平滑</text>
+      <text class="t" x="320" y="506">仅 train_moment.py 导入使用</text>
+      <text class="t" x="320" y="526">方向项用 sign()，梯度弱，须先消融</text>
+
+      <rect class="bx art" x="580" y="400" width="280" height="150" rx="12"/>
+      <text class="t h2 gray" x="596" y="426">checkpoints/ · 产物</text>
+      <text class="t" x="596" y="450">emb_MOMENT-1-base_pre.npz</text>
+      <text class="t dim" x="596" y="468">  (554 × 19 × 64 × 768) 嵌入缓存</text>
+      <text class="t" x="596" y="490">moment_fcao_head.pt</text>
+      <text class="t dim" x="596" y="508">  head_state_dict + horizon + val_metrics</text>
+      <text class="t" x="596" y="530">scaler.npz（prepare 输入 scaler）</text>
+
+      <rect class="bx art" x="1090" y="400" width="290" height="150" rx="12"/>
+      <text class="t h2 gray" x="1106" y="426">results/ · 产物</text>
+      <text class="t" x="1106" y="450">metrics.json（test R²/MSE/RMSE）</text>
+      <text class="t" x="1106" y="470">test_one_step_forecast.png</text>
+      <text class="t" x="1106" y="490">sample_forecasts.png</text>
+      <text class="t" x="1106" y="510">true_vs_pred_scatter.png</text>
+      <text class="t dim" x="1106" y="530">gbdt_metrics.json · feature_importances.csv</text>
+    </svg>
+    </div>
+  </div>
+
+  <!-- ==================== 2. 评估协议 ==================== -->
+  <div class="panel ro">
+    <h2>切分与评估协议：固定 512 → 24 · 3 折 walk-forward · 平静区制加权</h2>
+    <p class="cap">协议由 <code>prepare.py</code> 固定，只读且不得改写；测试集（最后 10%）只能由 <code>evaluate.py</code> 使用一次。</p>
+    <div class="scroller">
+    <svg viewBox="0 0 1440 400" role="img" aria-label="时间切分与三折前向验证">
+      <defs>
+        <marker id="m2g" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path d="M0,0 L9,4.5 L0,9 z" fill="#8b949e"/></marker>
+      </defs>
+
+      <text class="sec" x="24" y="30">① 记录级切分：1211 条原始记录（train 80% / val 10% / test 10%）</text>
+      <rect x="120" y="56" width="1007" height="40" rx="6" fill="rgba(59,130,246,.26)" stroke="#3b82f6" stroke-width="1.6"/>
+      <rect x="1127" y="56" width="126" height="40" rx="6" fill="rgba(210,153,34,.22)" stroke="#d29922" stroke-width="1.6"/>
+      <rect x="1253" y="56" width="127" height="40" rx="6" fill="rgba(248,81,73,.24)" stroke="#f85149" stroke-width="2"/>
+      <text class="t" x="600" y="81" text-anchor="middle">train 0 – 968（80%）</text>
+      <text class="t" x="1190" y="81" text-anchor="middle">val</text>
+      <text class="t red" x="1316" y="81" text-anchor="middle">test · 锁定</text>
+      <line x1="1127" y1="96" x2="1127" y2="110" stroke="#8b949e" stroke-width="1.2"/>
+      <line x1="1253" y1="96" x2="1253" y2="110" stroke="#8b949e" stroke-width="1.2"/>
+      <text class="t dim" x="120" y="124" text-anchor="middle">0</text>
+      <text class="t dim" x="1127" y="124" text-anchor="middle">968</text>
+      <text class="t dim" x="1253" y="124" text-anchor="middle">1089</text>
+      <text class="t dim" x="1380" y="124" text-anchor="end">1211</text>
+      <text class="t m" x="120" y="150">窗口（512+24=536 步）：训练起点 0..432（433 个）· 验证起点 456..553（98 个）· 测试起点 577..675（99 个）</text>
+
+      <text class="sec" x="24" y="192">② 窗口级 3 折 walk-forward：测试集之前的 554 个 pre 窗口，累积式前向验证（每折从同一初始 head 重训）</text>
+
+      <text class="t dim" x="112" y="224" text-anchor="end">Fold 0</text>
+      <rect x="120" y="205" width="632" height="28" rx="5" fill="rgba(63,185,80,.24)" stroke="#3fb950" stroke-width="1.4"/>
+      <rect x="752" y="205" width="209" height="28" rx="5" fill="rgba(240,136,62,.26)" stroke="#f0883e" stroke-width="1.4"/>
+      <text class="t" x="240" y="224">train 0..277（278）</text>
+      <text class="t orange" x="856" y="224" text-anchor="middle">val 278..369（92）</text>
+      <text class="t orange" x="752" y="247">波动率 0.1862 → w 2.0465 → 实际贡献 68.2%</text>
+
+      <text class="t dim" x="112" y="281" text-anchor="end">Fold 1</text>
+      <rect x="120" y="262" width="841" height="28" rx="5" fill="rgba(63,185,80,.24)" stroke="#3fb950" stroke-width="1.4"/>
+      <rect x="961" y="262" width="209" height="28" rx="5" fill="rgba(240,136,62,.26)" stroke="#f0883e" stroke-width="1.4"/>
+      <text class="t" x="240" y="281">train 0..369（370）</text>
+      <text class="t orange" x="1065" y="281" text-anchor="middle">val 370..461（92）</text>
+      <text class="t orange" x="961" y="304">波动率 0.6436 → w 0.5920 → 实际贡献 19.7%</text>
+
+      <text class="t dim" x="112" y="338" text-anchor="end">Fold 2</text>
+      <rect x="120" y="319" width="1050" height="28" rx="5" fill="rgba(63,185,80,.24)" stroke="#3fb950" stroke-width="1.4"/>
+      <rect x="1170" y="319" width="210" height="28" rx="5" fill="rgba(240,136,62,.26)" stroke="#f0883e" stroke-width="1.4"/>
+      <text class="t" x="240" y="338">train 0..461（462）</text>
+      <text class="t orange" x="1275" y="338" text-anchor="middle">val 462..553（92）</text>
+      <text class="t orange" x="1170" y="361">波动率 1.0542 → w 0.3614 → 贡献 12.0%</text>
+
+      <text class="t m" x="24" y="388">w_i = 1 / max(vol_i, 1e-6)，缩放至权重和为折数 3（train_moment.py 再归一化）；加权 val_r2 因此偏向平静的早期折——这是 program.md 固定的部署假设，不得按结果动态改权重。</text>
+    </svg>
+    </div>
+
+    <div class="stats">
+      <div class="stat blue"><div class="k">预测协议</div><div class="v">512 → 24</div><div class="n">输入 512 步，输出 24 步 horizon（不可改）</div></div>
+      <div class="stat orange"><div class="k">研究预算</div><div class="v">300 s</div><div class="n">TIME_BUDGET_SECONDS=300，纯训练墙钟（CPU 主路径）</div></div>
+      <div class="stat green"><div class="k">优化目标</div><div class="v">val_r2</div><div class="n">3 折 R²（原始量纲）按波动率权重加权平均</div></div>
+      <div class="stat gray"><div class="k">GBDT 基线（参照）</div><div class="v">≈ 0.60</div><div class="n">多步 test R²≈0.618 · lag1 特征重要性 0.553</div></div>
+      <div class="stat red"><div class="k">成功标准</div><div class="v">0.60 / 0.70 / 0.80</div><div class="n">追平 / 超越 17% / 超越 33% GBDT</div></div>
+      <div class="stat blue"><div class="k">样本规模</div><div class="v">554</div><div class="n">pre 窗口总数；每折验证 92 个，参数量须与之匹配</div></div>
+    </div>
+  </div>
+
+  <!-- ==================== 3. 模块读写边界 ==================== -->
+  <div class="panel">
+    <h2>模块读写边界与依赖关系</h2>
+    <p class="cap">红框 = 只读 harness（禁止修改，违反即实验无效）；绿框 = 可修改代码；灰框 = 落盘产物。</p>
+    <div class="grid">
+
+      <div class="card ro">
+        <h3>prepare.py<span class="badge b-ro">只读 · READ-ONLY</span></h3>
+        <ul>
+          <li><b>职责</b>：数据清洗、滑窗、标准化、3 折切分、波动率权重、指标、DataLoader、scaler 落盘</li>
+          <li><b>不可改</b>：常量、<code>split_windows/split_folds</code>、<code>fold_weights_by_volatility</code>、<code>regression_metrics</code>、<code>evaluate_split</code>、加载逻辑</li>
+          <li><b>被依赖</b>：train.py · train_moment.py · evaluate.py</li>
+          <li><b>ground truth</b>：<code>regression_metrics</code> 是唯一合法打分口径</li>
+        </ul>
+      </div>
+
+      <div class="card ro">
+        <h3>evaluate.py<span class="badge b-ro">只读 · READ-ONLY</span></h3>
+        <ul>
+          <li><b>职责</b>：加载 head 检查点、重建模型、最后 10% 测试窗口推理、反标准化、写指标与 3 类诊断图</li>
+          <li><b>不可改</b>：测试集协议、指标定义、图表逻辑</li>
+          <li><b>禁止</b>：把测试结果用于训练 / 选参 / 反选结构</li>
+          <li><b>运行时机</b>：方案全部冻结后只跑一次</li>
+        </ul>
+      </div>
+
+      <div class="card rw">
+        <h3>train_moment.py<span class="badge b-rw">可修改 · 主战场</span></h3>
+        <ul>
+          <li><b>职责</b>：MOMENT 组装、embedding 提取 / 缓存、head 结构与损失、训练循环、保存 checkpoint</li>
+          <li><b>依赖</b>：<code>momentfm</code> · <code>prepare</code> · <code>anti_lag_loss</code></li>
+          <li><b>现状问题</b>：<code>N_CHANNELS=19</code> 硬编码；<code>Linear(933888→128)</code> 约 1.2 亿参数 / 554 样本；训练走 <code>.net</code>、评估走 pipeline，双重调用契约</li>
+          <li><b>唯一产出</b>：val_r2（加权）与 head 检查点</li>
+        </ul>
+      </div>
+
+      <div class="card rw">
+        <h3>train.py<span class="badge b-rw">可改（非主链路）</span></h3>
+        <ul>
+          <li><b>职责</b>：GBDT 一步 / 递归多步基线，lag + rolling + 工艺特征网格搜索</li>
+          <li><b>只读依赖</b>：复用 <code>prepare</code> 的常量与指标</li>
+          <li><b>参照值</b>：一步 val_r2≈0.606 / test R²≈0.556；递归多步 test R²≈0.618；训练 ~13 s</li>
+          <li><b>意义</b>：lag1 重要性 0.553，是必须正面解决的自回归先验</li>
+        </ul>
+      </div>
+
+      <div class="card rw">
+        <h3>anti_lag_loss.py<span class="badge b-rw">可选组件</span></h3>
+        <ul>
+          <li><b>职责</b>：<code>AntiLagLoss</code> / <code>TrendAwareLoss</code>，组合 MSE + 方向/幅度趋势 + timing + 平滑</li>
+          <li><b>使用方</b>：仅 <code>train_moment.py</code> 导入</li>
+          <li><b>风险</b>：方向项经 <code>sign()</code> 后梯度几乎不可用；timing 项数值语义与注释不符</li>
+          <li><b>定位</b>：不得先于数据隔离与 AR 结构启用，须经消融验证</li>
+        </ul>
+      </div>
+
+      <div class="card art">
+        <h3>checkpoints/ · results/<span class="badge b-art">产物与检查点</span></h3>
+        <ul>
+          <li><b>checkpoints/</b>：<code>emb_MOMENT-1-base_pre.npz</code>（554×19×64×768）· <code>moment_fcao_head.pt</code>（仅 head_state_dict）· <code>scaler.npz</code></li>
+          <li><b>results/</b>：<code>metrics.json</code>、<code>gbdt_metrics.json</code>、<code>feature_importances.csv</code> 与 3 张诊断 PNG</li>
+          <li><b>风险</b>：缓存 key 不含模型 / 输入长度 / 特征版本 / 数据 hash → 改动后可能静默读旧 embedding；旧 head 会被误当新结果</li>
+          <li><b>纪律</b>：每轮实验前清理或版本化缓存，head scaler 必须随 checkpoint 保存</li>
+        </ul>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ==================== 4. 优化路线 ==================== -->
+  <div class="panel opt">
+    <h2>优化落地路线 Step 1–5（P0 底座 → P1 增强 → P2 冲刺）</h2>
+    <p class="cap">原则：最小改动、先恢复诚实性、再逐步增加能力；每步完成后才进入下一步，禁止并行堆叠多个结构变更。</p>
+    <div class="scroller">
+    <svg viewBox="0 0 1440 300" role="img" aria-label="优化落地路线图">
+      <defs>
+        <marker id="m3o" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+          <path d="M0,0 L9,4.5 L0,9 z" fill="#f0883e"/></marker>
+      </defs>
+
+      <!-- Step 1 -->
+      <rect class="bx opt" x="20" y="54" width="256" height="210" rx="12"/>
+      <rect x="206" y="64" width="60" height="20" rx="6" fill="rgba(240,136,62,.22)" stroke="#f0883e" stroke-width="1.3"/>
+      <text class="t orange" x="236" y="78" text-anchor="middle">P0</text>
+      <text class="t h2 orange" x="36" y="86">Step 1 · 修复 CV 泄漏</text>
+      <line class="rule" x1="36" y1="98" x2="260" y2="98"/>
+      <text class="t" x="36" y="120">每折独立 head + optimizer</text>
+      <text class="t" x="36" y="140">只遍历 ftr 更新梯度</text>
+      <text class="t" x="36" y="160">只在 fva 上推理打分</text>
+      <text class="t" x="36" y="180">记录每折 R²，按 fold_weights 汇总</text>
+      <text class="t" x="36" y="200">验证阶段禁止 backward()</text>
+      <text class="t dim" x="36" y="228">验收：batch_y 只来自 len(ftr)</text>
+      <text class="t dim" x="36" y="246">先用纯 MSE，不引入 AntiLagLoss</text>
+
+      <line class="lnk o" x1="276" y1="159" x2="300" y2="159" marker-end="url(#m3o)"/>
+
+      <!-- Step 2 -->
+      <rect class="bx opt" x="306" y="54" width="256" height="210" rx="12"/>
+      <rect x="492" y="64" width="60" height="20" rx="6" fill="rgba(240,136,62,.22)" stroke="#f0883e" stroke-width="1.3"/>
+      <text class="t orange" x="522" y="78" text-anchor="middle">P0</text>
+      <text class="t h2 orange" x="322" y="86">Step 2 · 显式 AR 支路</text>
+      <line class="rule" x1="322" y1="98" x2="546" y2="98"/>
+      <text class="t" x="322" y="120">取 lag1/2/3、最近差分、滚动统计</text>
+      <text class="t" x="322" y="140">小线性 / MLP 输出 24 步 baseline</text>
+      <text class="t" x="322" y="160">ŷ = AR baseline + MOMENT residual</text>
+      <text class="t" x="322" y="180">残差支路最后一层可零初始化</text>
+      <text class="t" x="322" y="200">特征只来自预测时可见的历史</text>
+      <text class="t dim" x="322" y="228">验收：AR-only ≥ last-value 基线</text>
+      <text class="t dim" x="322" y="246">只比较 AR only / AR+residual 两案</text>
+
+      <line class="lnk o" x1="562" y1="159" x2="586" y2="159" marker-end="url(#m3o)"/>
+
+      <!-- Step 3 -->
+      <rect class="bx opt" x="592" y="54" width="256" height="210" rx="12"/>
+      <rect x="778" y="64" width="60" height="20" rx="6" fill="rgba(240,136,62,.22)" stroke="#f0883e" stroke-width="1.3"/>
+      <text class="t orange" x="808" y="78" text-anchor="middle">P0/P1</text>
+      <text class="t h2 orange" x="608" y="86">Step 3 · 降维 head</text>
+      <line class="rule" x1="608" y1="98" x2="832" y2="98"/>
+      <text class="t" x="608" y="120">(C,P,D) mean/last pooling</text>
+      <text class="t" x="608" y="140">压缩到 128–512 维再进 head</text>
+      <text class="t" x="608" y="160">单层小 MLP，参数降到万级</text>
+      <text class="t" x="608" y="180">N_CHANNELS 由数据推断</text>
+      <text class="t" x="608" y="200">统一训练与评估的 head 调用契约</text>
+      <text class="t dim" x="608" y="228">验收：禁用 Linear(933888 → 128)</text>
+      <text class="t dim" x="608" y="246">日志打印 pooled 维度与参数量</text>
+
+      <line class="lnk o" x1="848" y1="159" x2="872" y2="159" marker-end="url(#m3o)"/>
+
+      <!-- Step 4 -->
+      <rect class="bx opt" x="878" y="54" width="256" height="210" rx="12"/>
+      <rect x="1064" y="64" width="60" height="20" rx="6" fill="rgba(240,136,62,.22)" stroke="#f0883e" stroke-width="1.3"/>
+      <text class="t orange" x="1094" y="78" text-anchor="middle">P1</text>
+      <text class="t h2 orange" x="894" y="86">Step 4 · 策略与损失消融</text>
+      <line class="rule" x1="894" y1="98" x2="1118" y2="98"/>
+      <text class="t" x="894" y="120">固定顺序：MSE → +差分 MSE</text>
+      <text class="t" x="894" y="140">→ 审计后的 AntiLagLoss</text>
+      <text class="t" x="894" y="160">optimizer 建在 epoch 外</text>
+      <text class="t" x="894" y="180">固定 seed / batch / 早停</text>
+      <text class="t" x="894" y="200">300 s 硬停止，打印每折耗时</text>
+      <text class="t dim" x="894" y="228">验收：每项单独 ablation 记录</text>
+      <text class="t dim" x="894" y="246">一次只引入一个训练技巧</text>
+
+      <line class="lnk o" x1="1134" y1="159" x2="1158" y2="159" marker-end="url(#m3o)"/>
+
+      <!-- Step 5 -->
+      <rect class="bx opt" x="1164" y="54" width="256" height="210" rx="12"/>
+      <rect x="1350" y="64" width="60" height="20" rx="6" fill="rgba(240,136,62,.22)" stroke="#f0883e" stroke-width="1.3"/>
+      <text class="t orange" x="1380" y="78" text-anchor="middle">P2</text>
+      <text class="t h2 orange" x="1180" y="86">Step 5 · 解冻与融合</text>
+      <line class="rule" x1="1180" y1="98" x2="1404" y2="98"/>
+      <text class="t" x="1180" y="120">前提：前四步已有稳定正向收益</text>
+      <text class="t" x="1180" y="140">解冻最后 1–2 层 Transformer</text>
+      <text class="t" x="1180" y="160">encoder lr 远低于 head lr</text>
+      <text class="t" x="1180" y="180">必须删除 frozen embedding 缓存</text>
+      <text class="t" x="1180" y="200">GBDT / AR 残差先验或后验融合</text>
+      <text class="t dim" x="1180" y="228">验收：预算内步数不足则放弃</text>
+      <text class="t dim" x="1180" y="246">融合权重不得用测试 R² 调参</text>
+
+      <text class="t m" x="20" y="288">交付判定：严格 3 折 walk-forward 得到可信加权 val_r2 → 测试指标与验证趋势一致（无断崖）→ 5 分钟 CPU 预算内稳定运行 → 以最小可解释结构挑战 GBDT 的 val_r2≈0.60。</text>
+    </svg>
+    </div>
+  </div>
+
+  <div class="meta" style="margin-top:-6px">
+    生成依据：<code>docs/架构梳理与优化建议.md</code>（架构事实以该文档为准，并抽查源码核对）。颜色语义：数据=蓝 · 只读=红 · 可改=绿 · 产物=灰 · 优化=橙。
+  </div>
+
+</div>
+</body>
+</html>

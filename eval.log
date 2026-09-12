@@ -2,5 +2,6 @@
   torch.utils._pytree._register_pytree_node(
 /Users/keweizhao/Study/time-model-finetune/.venv/lib/python3.11/site-packages/momentfm/models/moment.py:174: UserWarning: Only reconstruction head is pre-trained. Classification and forecasting heads must be fine-tuned.
   warnings.warn("Only reconstruction head is pre-trained. Classification and forecasting heads must be fine-tuned.")
-test R2=0.0053 MSE=0.1602 RMSE=0.4003
+Model: head_in=240 (AR 16 + exog 24 + LEAD 8 + pooled-MOM 192)
+test R2=-0.2529 MSE=0.2018 RMSE=0.4492
 figures saved to results/

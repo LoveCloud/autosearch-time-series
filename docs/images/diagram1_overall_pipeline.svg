@@ -1,0 +1,58 @@
+<svg viewBox="0 0 680 540" width="680" height="540" xmlns="http://www.w3.org/2000/svg">
+  <title>回转窑时序模型整体流程</title>
+  <desc>从数据输入到预测输出的完整架构流程图</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <text x="340" y="25" text-anchor="middle" font-size="15" font-weight="500" fill="#2C2C2A" font-family="SimHei, Arial Unicode MS, sans-serif">回转窑时序模型整体流程</text>
+
+  <rect x="60" y="45" width="560" height="95" rx="12" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+  <circle cx="90" cy="92" r="16" fill="#378ADD"/>
+  <text x="90" y="92" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" fill="#FFFFFF" font-family="SimHei, Arial Unicode MS, sans-serif">1</text>
+  <text x="120" y="78" font-size="14" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">数据输入层</text>
+  <text x="120" y="100" font-size="12" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">被控变量 CV: 窑电流 · 窑尾温度 · 窑尾负压</text>
+  <text x="120" y="120" font-size="12" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">操作变量 MV: 喂煤量 · 窑速 · 高温风机 · 喂料量</text>
+
+  <line x1="340" y1="140" x2="340" y2="158" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="60" y="160" width="560" height="60" rx="12" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+  <circle cx="90" cy="190" r="16" fill="#378ADD"/>
+  <text x="90" y="190" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" fill="#FFFFFF" font-family="SimHei, Arial Unicode MS, sans-serif">2</text>
+  <text x="120" y="178" font-size="14" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">数据预处理</text>
+  <text x="120" y="198" font-size="12" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">跨产能对齐 · 无量纲归一化（标称煤耗 / 弗劳德数 / 等效负荷比 / 标称料耗）</text>
+
+  <line x1="340" y1="220" x2="340" y2="238" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="60" y="240" width="560" height="85" rx="12" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+  <circle cx="90" cy="282" r="16" fill="#378ADD"/>
+  <text x="90" y="282" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" fill="#FFFFFF" font-family="SimHei, Arial Unicode MS, sans-serif">3</text>
+  <text x="120" y="268" font-size="14" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">特征工程</text>
+  <rect x="125" y="285" width="155" height="30" rx="6" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="202" y="300" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">多尺度滑动窗口</text>
+  <rect x="290" y="285" width="155" height="30" rx="6" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="367" y="300" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">物理机理残差</text>
+  <rect x="455" y="285" width="155" height="30" rx="6" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="532" y="300" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">Beta-VAE 隐空间解耦</text>
+
+  <line x1="340" y1="325" x2="340" y2="343" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="60" y="345" width="560" height="70" rx="12" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+  <circle cx="90" cy="380" r="16" fill="#378ADD"/>
+  <text x="90" y="380" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" fill="#FFFFFF" font-family="SimHei, Arial Unicode MS, sans-serif">4</text>
+  <text x="120" y="368" font-size="14" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">模型架构: TimesFM / Timer-XL</text>
+  <text x="120" y="388" font-size="12" fill="#444441" font-family="SimHei, Arial Unicode MS, sans-serif">通道独立 (CI) 编码 → 外生协变量后融合 (Late Fusion) 解码</text>
+
+  <line x1="340" y1="415" x2="340" y2="433" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="60" y="435" width="560" height="85" rx="12" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+  <circle cx="90" cy="477" r="16" fill="#378ADD"/>
+  <text x="90" y="477" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" fill="#FFFFFF" font-family="SimHei, Arial Unicode MS, sans-serif">5</text>
+  <text x="120" y="463" font-size="14" font-weight="500" fill="#0C447C" font-family="SimHei, Arial Unicode MS, sans-serif">输出与评估</text>
+  <rect x="125" y="480" width="220" height="30" rx="6" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="235" y="495" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">工况预测波形 · What-if 推演</text>
+  <rect x="360" y="480" width="250" height="30" rx="6" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+  <text x="485" y="495" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#085041" font-family="SimHei, Arial Unicode MS, sans-serif">DTW Error · DA · Lag-Time</text>
+</svg>
