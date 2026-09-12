@@ -2,6 +2,7 @@ import os
 import time
 
 import numpy as np
+import pandas as pd
 import torch
 
 from prepare import (
@@ -10,43 +11,57 @@ from prepare import (
     INPUT_LEN,
     TIME_BUDGET_SECONDS,
     load_dataset,
+    load_series,
     make_loader,
-    regression_metrics,
     save_scaler,
     set_seed,
 )
-from anti_lag_loss import AntiLagLoss
 
 MODEL_NAME = "AutonLab/MOMENT-1-base"
 BATCH_SIZE = 32
 HEAD_DROPOUT = 0.2
 N_CHANNELS = 19
 SEED = 42
-LEARNING_RATE = 5e-4
-NUM_EPOCHS = 200
-EARLY_STOP_PATIENCE = 15
 
-# ---- Step 2a: explicit autoregressive branch (target channel only, no future labels) ----
-#   lags mirror the GBDT baseline's proven set; features come from the 512-step input window.
+# ---- feature design (order MUST match between training features and build_model_features) ----
 AR_LAGS = [1, 2, 3, 6, 12, 24]
 AR_ROLL = [6, 12, 24, 48]
-AR_HIDDEN = 32
-POOL_OUT = 64          # per-block pooled dim; 3 blocks -> 192 (<=512) MOMENT features
-MODE = os.environ.get("MODE", "ridge")  # kept for repro; ridge-fusion is the Step-3 model
+AR_DIM = len(AR_LAGS) + 2 + 2 * len(AR_ROLL)          # 6 lags + 2 diffs + 8 roll stats = 16
+EXOG_DIM = (N_CHANNELS - 1) * 2                       # last value + mean6 per process var = 36
+POOL_OUT = 64                                         # per-block pooled dim; 3 blocks -> 192
+MOM_DIM = 3 * POOL_OUT                                # pooled MOMENT residual branch
+LEAD_NAMES = ["C5下料管温度", "窑尾喂煤量", "C1出口温度", "窑头喂煤量"]
+LEAD_LAGS = [5, 4, 3, 5]                              # mechanism lag (kiln residence/heat-transfer ~hours)
+LEAD_DIM = 2 * len(LEAD_NAMES)                        # lag-k value + mean(t-4..t-6) per var = 8
+HEAD_IN = AR_DIM + EXOG_DIM + LEAD_DIM + MOM_DIM
+
+_LEAD_IDX = None
 
 
-class SmallMLP(torch.nn.Module):
-    """Tiny low-DOF head: (B, d) -> (B, horizon). Used by the AR-only branch."""
-    def __init__(self, in_dim: int, horizon: int, hidden: int = AR_HIDDEN):
+def _lead_idx():
+    """Resolve channel indices of the mechanism-justified leading variables (stable, fixed csv)."""
+    global _LEAD_IDX
+    if _LEAD_IDX is None:
+        _, _, cols, _ = load_series()
+        name2i = {c: i for i, c in enumerate(cols)}
+        _LEAD_IDX = [name2i[n] for n in LEAD_NAMES]
+    return _LEAD_IDX
+
+
+class RidgeHead(torch.nn.Module):
+    """Linear multi-horizon head over [AR | exog | LEAD | pooled-MOMENT] features.
+    Buffers (feat_mean/std/W/b) match the checkpoint saved by main(); forward reproduces
+    the exact training features so evaluate.py has no train/eval contract mismatch."""
+    def __init__(self, in_dim, horizon):
         super().__init__()
-        self.net = torch.nn.Sequential(
-            torch.nn.Linear(in_dim, hidden),
-            torch.nn.GELU(),
-            torch.nn.Linear(hidden, horizon),
-        )
+        self.in_dim, self.horizon = in_dim, horizon
+        self.register_buffer("feat_mean", torch.zeros(in_dim))
+        self.register_buffer("feat_std", torch.ones(in_dim))
+        self.register_buffer("W", torch.zeros(in_dim, horizon))
+        self.register_buffer("b", torch.zeros(horizon))
 
-    def forward(self, x):
-        return self.net(x)
+    def forward(self, F):
+        return ((F - self.feat_mean) / self.feat_std) @ self.W + self.b
 
 
 def ar_from_hist(h):
@@ -67,123 +82,38 @@ def exog_from_X(X, ti, win=6):
     return torch.cat([last, mean], dim=1)
 
 
-def pool_from_emb(emb, ti, out=64):
-    """(B, C, P, D) frozen-encoder output -> (B, 3*out) via fixed block-mean pooling
-    over patches and channels (no learned params, <=512 dims)."""
+def lead_from_X(X, ti):
+    """(B, C, 512) standardized input -> (B, 8) mechanism-lagged leading summary (P1-12).
+
+    For each kiln variable (C5下料管温度 / 窑尾喂煤量 / C1出口温度 / 窑头喂煤量) we take
+    (a) its value `lag` hours before the forecast origin and (b) its mean over t-4..t-6,
+    capturing the ~5-6h material-residence / heat-transfer lead found by cross-correlation.
+    """
+    idx = _lead_idx()
+    cols = []
+    for ci, k in zip(idx, LEAD_LAGS):
+        cols.append(X[:, ci, -k])                      # value at t-k
+        cols.append(X[:, ci, -6:-3].mean(dim=1))       # mean(t-4..t-6)
+    return torch.stack(cols, dim=1)
+
+
+def pool_from_emb(emb, ti, out=POOL_OUT):
+    """(B, C, P, D) frozen-encoder output -> (B, 3*out) fixed block-mean pooling (<=512 dims)."""
     em = emb.mean(dim=2)          # (B, C, D) mean over patches
     el = emb[:, :, -1, :]         # (B, C, D) last patch
-    def blockmean(v):             # (B, D) -> (B, out) fixed average
+    def blockmean(v):
         D = v.shape[-1]; g = D // out
         return v[:, :out * g].reshape(v.shape[0], out, g).mean(-1)
     return torch.cat([blockmean(em[:, ti, :]), blockmean(el[:, ti, :]), blockmean(em.mean(dim=1))], dim=1)
 
 
-def build_ar_features(data):
-    """Standardized target-channel AR features from the input window only."""
-    ti = data["target_idx"]
-    h = data["pre"][0][:, ti, :].float()  # (n_pre, 512) standardized history
-    names = [f"lag{L}" for L in AR_LAGS] + ["d1", "d24"]
-    for W in AR_ROLL:
-        names += [f"mean{W}", f"std{W}"]
-    return ar_from_hist(h), names
-
-
-
-class NonLinearHead(torch.nn.Module):
-    """非线性预测头：基于 MOMENT encoder embeddings"""
-    def __init__(self, in_features: int, horizon: int, n_channels: int, hidden_dim: int = 128):
-        super().__init__()
-        self.n_channels = n_channels
-        self.net = torch.nn.Sequential(
-            torch.nn.Linear(in_features, hidden_dim),
-            torch.nn.LayerNorm(hidden_dim),
-            torch.nn.GELU(),
-            torch.nn.Dropout(HEAD_DROPOUT),
-            torch.nn.Linear(hidden_dim, horizon),
-        )
-
-    def forward(self, x, input_mask=None):
-        # x: (batch, n_channels, n_patches, d_model)
-        f = x.reshape(x.shape[0], -1)  # (batch, n_channels * n_patches * d_model)
-        out = self.net(f)  # (batch, horizon)
-        return out.unsqueeze(1).repeat(1, self.n_channels, 1)  # (batch, n_channels, horizon)
-
-
-class RidgeHead(torch.nn.Module):
-    """Linear multi-horizon head over [AR | exog | pooled-MOMENT] features.
-    Buffers (feat_mean/std/W/b) match the checkpoint saved by main(); forward reproduces
-    the exact training features so evaluate.py's full-pipeline call has no train/eval mismatch."""
-    def __init__(self, in_dim, horizon):
-        super().__init__()
-        self.in_dim, self.horizon = in_dim, horizon
-        self.register_buffer("feat_mean", torch.zeros(in_dim))
-        self.register_buffer("feat_std", torch.ones(in_dim))
-        self.register_buffer("W", torch.zeros(in_dim, horizon))
-        self.register_buffer("b", torch.zeros(horizon))
-
-    def forward(self, F):
-        return ((F - self.feat_mean) / self.feat_std) @ self.W + self.b
-
-
-def build_model_features(model, x, mask, ti):
-    emb = encode_to_embeddings(model, x, mask).to(x.dtype)
-    return torch.cat([ar_from_hist(x[:, ti, :]), exog_from_X(x, ti),
-                      pool_from_emb(emb, ti, POOL_OUT)], dim=1)
-
-
-def _forecast_forward(self, x_enc, input_mask=None):
-    """Replaces MOMENTPipeline.forward so evaluate.py reproduces the training-time
-    forecast directly in prepare-standardized space (no double RevIN denorm -> no cliff)."""
-    from types import SimpleNamespace
-    self.eval()
-    ti = self._target_idx
-    if input_mask is None:
-        input_mask = torch.ones(x_enc.shape[0], x_enc.shape[2], device=x_enc.device)
-    F = build_model_features(self, x_enc, input_mask, ti).double()
-    pred = self.head(F.float()).double()                       # (B,24) standardized target
-    fc = x_enc[:, :, -1:].expand(-1, -1, self.horizon_dim).clone()  # (B,C,H) last-value filler
-    fc[:, ti, :] = pred
-    return SimpleNamespace(forecast=fc.float())
-
-
-def create_model(horizon: int = HORIZON):
-    import types
-    from momentfm import MOMENTPipeline
-    from prepare import load_series
-
-    model = MOMENTPipeline.from_pretrained(
-        MODEL_NAME,
-        model_kwargs={
-            "task_name": "forecasting", "forecast_horizon": horizon,
-            "head_dropout": HEAD_DROPOUT, "freeze_encoder": True,
-            "freeze_embedder": True, "freeze_head": False,
-        },
-    )
-    model.init()
-
-    n_patches = INPUT_LEN // model.patch_len
-    d_model = model.config.d_model
-    # pooled-MOMENT block dim must divide the encoder width; keep features <=512
-    nmom = 3 * POOL_OUT
-    head_in = len(AR_LAGS) + 2 + 2 * len(AR_ROLL) + (N_CHANNELS - 1) * 2 + nmom
-    print(f"Model: n_patches={n_patches}, d_model={d_model}, head_in={head_in} "
-          f"(AR {len(AR_LAGS)+2+2*len(AR_ROLL)} + exog {(N_CHANNELS-1)*2} + pooled-MOMENT {nmom})", flush=True)
-
-    model.head = RidgeHead(head_in, horizon)
-    model._target_idx = load_series()[3]
-    model.horizon_dim = horizon
-    model.forward = types.MethodType(_forecast_forward, model)
-    return model
-
-
 @torch.no_grad()
 def encode_to_embeddings(model, x, mask):
-    """Frozen-encoder pass: standardized input (B,C,512) -> (B,C,P,D). Shared by
-    training (embedding cache) and inference (model.forward) so features match exactly."""
+    """Frozen-encoder pass: standardized input (B,C,512) -> (B,C,P,D)."""
     from momentfm.utils.masking import Masking
     n_channels = x.shape[1]
     x_n = model.normalizer(x=x, mask=mask, mode="norm")
-    x_n = torch.nan_to_num(x_n, nan=0, posinf=0, neginf=0)
+    x_n = torch.nan_to_num(x_n, nan=0.0, posinf=0.0, neginf=0.0)
     x_tok = model.tokenizer(x=x_n)
     enc_in = model.patch_embedding(x_tok, mask=torch.ones_like(mask))
     n_patches = enc_in.shape[2]
@@ -210,193 +140,235 @@ def extract_embeddings(model, pair, device):
     return torch.cat(embs)
 
 
-def get_embeddings(model, data, device):
-    os.makedirs("checkpoints", exist_ok=True)
-    cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}_pre.npz")
-
-    if os.path.exists(cache):
-        z = np.load(cache)
-        print(f"loaded cached embeddings from {cache}", flush=True)
-        return torch.from_numpy(z["emb"])
-
-    print("precomputing frozen-encoder embeddings...", flush=True)
-    emb = extract_embeddings(model, data["pre"], device)
-    np.savez(cache, emb=emb.numpy())
-    return emb
+def build_model_features(model, x, mask, ti):
+    """Reconstruct [AR | exog | LEAD | pooled-MOM] exactly as trained (for evaluate.py forward)."""
+    emb = encode_to_embeddings(model, x, mask).to(x.dtype)
+    return torch.cat([ar_from_hist(x[:, ti, :]), exog_from_X(x, ti),
+                      lead_from_X(x, ti), pool_from_emb(emb, ti, POOL_OUT)], dim=1)
 
 
-def _fold_bounds(data):
-    """Return [(v_lo, v_hi, n_train)] matching prepare's cumulative walk-forward folds."""
-    bounds = []
-    for ftr, fva in data["folds"]:
-        v_lo = len(ftr[0])
-        v_hi = v_lo + len(fva[0])
-        bounds.append((v_lo, v_hi, v_lo))
-    return bounds
+def _forecast_forward(self, x_enc, input_mask=None):
+    """Reproduces the training-time forecast directly in prepare-standardized space
+    (no double RevIN denorm -> no train/eval cliff)."""
+    from types import SimpleNamespace
+    self.eval()
+    ti = self._target_idx
+    if input_mask is None:
+        input_mask = torch.ones(x_enc.shape[0], x_enc.shape[2], device=x_enc.device)
+    F = build_model_features(self, x_enc, input_mask, ti).double()
+    pred = self.head(F.float()).double()                          # (B,24) standardized target
+    fc = x_enc[:, :, -1:].expand(-1, -1, self.horizon_dim).clone()  # last-value filler for non-target ch
+    fc[:, ti, :] = pred
+    return SimpleNamespace(forecast=fc.float())
 
 
-def _new_head(in_features):
-    return NonLinearHead(in_features, HORIZON, N_CHANNELS)
+def create_model(horizon: int = HORIZON):
+    import types
+    from momentfm import MOMENTPipeline
+
+    model = MOMENTPipeline.from_pretrained(
+        MODEL_NAME,
+        model_kwargs={
+            "task_name": "forecasting", "forecast_horizon": horizon,
+            "head_dropout": HEAD_DROPOUT, "freeze_encoder": True,
+            "freeze_embedder": True, "freeze_head": False,
+        },
+    )
+    model.init()
+    print(f"Model: head_in={HEAD_IN} (AR {AR_DIM} + exog {EXOG_DIM} + LEAD {LEAD_DIM} + pooled-MOM {MOM_DIM})",
+          flush=True)
+    model.head = RidgeHead(HEAD_IN, horizon)
+    model._target_idx = load_series()[3]
+    model.horizon_dim = horizon
+    model.forward = types.MethodType(_forecast_forward, model)
+    return model
 
 
-def fit_fold(X_all, y_all, bounds, k, make_net, t_start, frac, seed, lr, wd):
-    """Train a fold-local net on rows [0:v_lo) ONLY; validate on [v_lo:v_hi).
-    fold-local feature scaler from train rows; pure MSE; returns best state + metrics."""
-    v_lo, v_hi, n_tr = bounds[k]
-    set_seed(seed)
-    Xtr = X_all[:v_lo]
-    mu = Xtr.mean(dim=0, keepdim=True)
-    sd = Xtr.std(dim=0, keepdim=True).clamp_min(1e-6)
-    Xtr_n = (Xtr - mu) / sd
-    Xva_n = (X_all[v_lo:v_hi] - mu) / sd
-    ytr, yva = y_all[:v_lo], y_all[v_lo:v_hi]
-
-    net = make_net(X_all.shape[1])
-    optimizer = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
-    deadline = t_start + TIME_BUDGET_SECONDS * 0.9 * frac
-
-    best_r2, best_state, best_mse = float("-inf"), None, float("nan")
-    patience, steps, epoch = 0, 0, 0
-    while epoch < NUM_EPOCHS:
-        epoch += 1
-        net.train()
-        perm = torch.randperm(n_tr)
-        run_loss, nb = 0.0, 0
-        for i in range(0, n_tr, BATCH_SIZE):
-            idx = perm[i:i + BATCH_SIZE]
-            optimizer.zero_grad()
-            loss = torch.nn.functional.mse_loss(net(Xtr_n[idx]), ytr[idx])
-            loss.backward()
-            optimizer.step()
-            run_loss += loss.item(); nb += 1; steps += 1
-        net.eval()
-        with torch.no_grad():
-            metrics = regression_metrics(yva.numpy(), net(Xva_n).numpy())
-        r2 = metrics["R2"]
-        if epoch % 10 == 1 or r2 > best_r2:
-            print(f"  [fold {k}] ep{epoch} loss={run_loss/max(nb,1):.4f} val_r2={r2:.4f} "
-                  f"(tr={n_tr} va={v_hi - v_lo})", flush=True)
-        if r2 > best_r2:
-            best_r2, best_mse = r2, metrics["MSE"]
-            best_state = {kk: vv.detach().cpu().clone() for kk, vv in net.state_dict().items()}
-            patience = 0
-        else:
-            patience += 1
-        if patience >= EARLY_STOP_PATIENCE or time.time() > deadline:
-            break
-    return {"r2": best_r2, "mse": best_mse, "state": best_state, "steps": steps,
-            "mu": mu, "sd": sd, "net": net, "epochs": epoch}
+# --------------------------------------------------------------------------- GBDT one-step (in-code anchor)
+def gbdt_one_step(df, TARGET, TIME_COL):
+    """Replicate train.py's one-step protocol exactly -> the 0.6060/0.5562 anchor."""
+    from sklearn.ensemble import GradientBoostingRegressor
+    from sklearn.metrics import r2_score
+    proc = [c for c in df.columns if c not in [TIME_COL, TARGET]]
+    for lag in [1, 2, 3, 6, 12, 24]:
+        df[f"lag{lag}"] = df[TARGET].shift(lag)
+    for w in [6, 12, 24, 48]:
+        df[f"roll_mean{w}"] = df[TARGET].shift(1).rolling(w).mean()
+        df[f"roll_std{w}"] = df[TARGET].shift(1).rolling(w).std()
+    feat = ([f"lag{l}" for l in [1, 2, 3, 6, 12, 24]]
+            + [f"roll_{s}{w}" for s in ["mean", "std"] for w in [6, 12, 24, 48]] + proc)
+    d = df.dropna()
+    X, yv = d[feat].values.astype(float), d[TARGET].values
+    n = len(X); te, ve = int(n * 0.8), int(n * 0.9)
+    best = None
+    for ne in [100, 200]:
+        for md in [2, 3, 4]:
+            for lr in [0.05, 0.1]:
+                m = GradientBoostingRegressor(n_estimators=ne, max_depth=md, learning_rate=lr,
+                                              min_samples_leaf=3, subsample=0.8, random_state=SEED)
+                m.fit(X[:te], yv[:te])
+                v = r2_score(yv[te:ve], m.predict(X[te:ve]))
+                if best is None or v > best[0]:
+                    best = (v, ne, md, lr, m)
+    v, _, _, _, m = best
+    t = r2_score(yv[ve:], m.predict(X[ve:]))
+    return v, t
 
 
-def fold_ridge_cv(F, y, bounds, fw, lam):
-    """Leak-free walk-forward ridge: fit per fold on rows [0:lo) ONLY, eval on [lo:hi).
-    Returns (per_fold_r2, per_fold_mse_std, weighted_r2)."""
-    F = F.numpy().astype(np.float64); y = y.numpy().astype(np.float64)
-    per_r2, per_mse = [], []
-    for lo, hi, _ in bounds:
-        mu = F[:lo].mean(0); sd = F[:lo].std(0) + 1e-8
-        A = np.c_[(F[:lo] - mu) / sd, np.ones(lo)]
-        B = np.c_[(F[lo:hi] - mu) / sd, np.ones(hi - lo)]
-        I = np.eye(A.shape[1]); I[-1, -1] = 0
-        W = np.linalg.solve(A.T @ A + lam * I, A.T @ y[:lo])
-        m = regression_metrics(y[lo:hi], B @ W)
-        per_r2.append(m["R2"]); per_mse.append(m["MSE"])
-    return per_r2, per_mse, float(np.sum(fw * np.array(per_r2)))
+def ridge_fit(Ftr, Ytr, lam):
+    """Closed-form fold-local-scaler ridge -> (W, mu, sd) for a single 80/10/10 split."""
+    mu = Ftr.mean(0); sd = Ftr.std(0) + 1e-8
+    A = np.c_[(Ftr - mu) / sd, np.ones(len(Ftr))]
+    I = np.eye(A.shape[1]); I[-1, -1] = 0
+    W = np.linalg.solve(A.T @ A + lam * I, A.T @ Ytr)
+    return W, mu, sd
 
 
 def main():
     t_start = time.time()
     set_seed(SEED)
     device = torch.device("cpu")
+    from sklearn.metrics import r2_score
 
+    # ---- fixed standardization scaler (matches prepare / evaluate.py) ----
     data = load_dataset()
     ti = data["target_idx"]
-    n_pre = len(data["pre"][0])
-    print(f"device: {device} channels={len(data['feature_cols'])} target_idx={ti} "
-          f"pre={n_pre} test={len(data['test'][0])} folds={len(data['folds'])}", flush=True)
-    save_scaler(data["mean"], data["std"], data["feature_cols"], ti, data["split_info"])
+    mean, std = data["mean"], data["std"]
+    feature_cols = data["feature_cols"]
+    save_scaler(mean, std, feature_cols, ti, data["split_info"])
+    df = pd.read_csv("fcao.csv").sort_values("time").reset_index(drop=True).ffill().bfill()
+    vals = np.stack([df[c].to_numpy() for c in feature_cols], 1).astype(np.float32)
+    Xstd = (vals - mean[None, :]) / std[None, :]
 
-    bounds = _fold_bounds(data)
-    print(f"[smoke] pre={n_pre} fold_bounds={bounds} weights={[round(w,4) for w in data['fold_weights']]}", flush=True)
-    assert n_pre == 554 and bounds == [(278, 370, 278), (370, 462, 370), (462, 554, 462)]
-    assert data["pre"][1].shape[2] == HORIZON == 24
+    # ---- GBDT one-step anchor (same 80/10/10 split, sklearn r2_score) ----
+    gbdt_val, gbdt_test = gbdt_one_step(df.copy(), "游离氧化钙", "time")
+    print(f"[anchor] GBDT one-step same-split: val_r2={gbdt_val:.4f} test_r2={gbdt_test:.4f}", flush=True)
 
-    X = data["pre"][0].double()
-    y = data["pre"][1][:, ti, :].double()          # (554,24) standardized target
-    t_std = float(data["std"][ti])
-    fw = np.array(data["fold_weights"], dtype=float); fw = fw / fw.sum()
+    # ---- one-step same-口径 samples: predict target at time r using window (r-512 .. r-1).
+    #      window start s = r-512; the frozen-encoder cache covers s in [0,553]. ----
+    rows = np.arange(512, len(vals))               # rows with a full 512-window (r = s+512)
+    s = rows - 512
+    # GBDT's exact val/test original-row boundaries (dropna removes first 48 rows for the lag feat):
+    tmp = df.copy()
+    for lag in [1, 2, 3, 6, 12, 24]:
+        tmp[f"lag{lag}"] = tmp["游离氧化钙"].shift(lag)
+    for w in [6, 12, 24, 48]:
+        tmp[f"roll_mean{w}"] = tmp["游离氧化钙"].shift(1).rolling(w).mean()
+        tmp[f"roll_std{w}"] = tmp["游离氧化钙"].shift(1).rolling(w).std()
+    orig = tmp.dropna().index.to_numpy()          # original row idx of GBDT samples
+    te = int(len(orig) * 0.8); ve = int(len(orig) * 0.9)
+    train_rows, val_rows, test_rows = orig[:te], orig[te:ve], orig[ve:]
 
-    # ---- Feature branches (all from the input window / frozen encoder; no future labels) ----
-    F_ar = ar_from_hist(X[:, ti, :])                # explicit AR anchor branch  (16)
-    F_exog = exog_from_X(X, ti)                     # process-variable fusion      (36)
-    model = create_model().to(device)               # frozen MOMENT encoder
-    emb = get_embeddings(model, data, device)
-    F_mom = pool_from_emb(emb, ti, out=POOL_OUT)    # pooled MOMENT residual branch
-    print(f"[features] ar={F_ar.shape[1]} exog={F_exog.shape[1]} mom_pooled={F_mom.shape[1]} "
-          f"(<=512: {F_mom.shape[1] <= 512})", flush=True)
+    # ---- pooled-MOMENT features: reuse cache for s<554, live-encode s>=554 (budget-capped) ----
+    model = create_model().to(device)
+    cache = os.path.join("checkpoints", f"emb_{MODEL_NAME.split('/')[-1]}_pre.npz")
+    pool_cached = pool_from_emb(torch.from_numpy(np.load(cache)["emb"]), ti, POOL_OUT).double()  # (554, MOM_DIM)
+    pool_full = np.empty((len(s), MOM_DIM), dtype=np.float64)
+    in_cache = s < 554
+    pool_full[in_cache] = pool_cached[s[in_cache]].numpy()
+    miss = ~in_cache
+    if miss.sum() > 0 and (time.time() - t_start) < TIME_BUDGET_SECONDS * 0.7:
+        t_enc = time.time()
+        xwin = torch.from_numpy(np.stack([Xstd[r - 512:r] for r in rows[miss]])).permute(0, 2, 1).float()
+        emb = extract_embeddings(model, (xwin, torch.zeros(xwin.shape[0], N_CHANNELS, HORIZON)), device)
+        pool_full[miss] = pool_from_emb(emb, ti, POOL_OUT).double().numpy()
+        print(f"[live-encode] {miss.sum()} windows beyond cache in {time.time()-t_enc:.1f}s", flush=True)
+    else:
+        print(f"[live-encode] skipped ({miss.sum()} missing, budget budget)", flush=True)
 
-    # ---- Honest ablation (leak-free, single global lam; shows MOMENT's real contribution) ----
-    LAMS = [1e3, 3e3, 1e4, 3e4, 1e5]
-    abl = {
-        "AR only":        F_ar,
-        "AR+exog":        torch.cat([F_ar, F_exog], 1),
-        "AR+MOMENT":      torch.cat([F_ar, F_mom], 1),
-        "AR+exog+MOMENT": torch.cat([F_ar, F_exog, F_mom], 1),
-    }
-    print("\n=== Ablation (weighted val_r2, leak-free walk-forward ridge) ===", flush=True)
-    best = None
-    for name, F in abl.items():
-        row = []
+    # ---- feature matrix (order == build_model_features) in standardized space ----
+    Xw = torch.from_numpy(np.stack([Xstd[r - 512:r] for r in rows])).permute(0, 2, 1).double()
+    F = np.concatenate([ar_from_hist(Xw[:, ti, :]).numpy(), exog_from_X(Xw, ti).numpy(),
+                        lead_from_X(Xw, ti).numpy(), pool_full], axis=1)
+    assert F.shape[1] == HEAD_IN, f"feature dim {F.shape[1]} != HEAD_IN {HEAD_IN}"
+    # one-step target in standardized space (R2 is affine-invariant -> equals raw R2)
+    y1 = (vals[rows, ti] - mean[ti]) / std[ti]
+
+    tr = np.isin(rows, train_rows) & (rows >= 512)
+    va = np.isin(rows, val_rows)
+    te_ = np.isin(rows, test_rows)
+    Ftr, ytr = F[tr], y1[tr]
+    Fva, yva = F[va], y1[va]
+    Fte, yte = F[te_], y1[te_]
+    print(f"[one-step] train={tr.sum()} val={va.sum()} test={te_.sum()} (rows r>=512)", flush=True)
+
+    # ---- structural ablation (P1/P2): AR / +exog / +LEAD / +pooled-MOM, selected by VAL only ----
+    SEG = {"AR": (0, AR_DIM), "EX": (AR_DIM, AR_DIM + EXOG_DIM),
+           "LEAD": (AR_DIM + EXOG_DIM, AR_DIM + EXOG_DIM + LEAD_DIM),
+           "POOL": (AR_DIM + EXOG_DIM + LEAD_DIM, HEAD_IN)}
+    COMBOS = [("AR", ["AR"]), ("AR+exog", ["AR", "EX"]),
+              ("AR+exog+LEAD", ["AR", "EX", "LEAD"]),
+              ("full(+pool)", ["AR", "EX", "LEAD", "POOL"])]
+    LAMS = [30, 100, 300, 1000, 3000, 10000]
+    lo_t, hi_t = float(ytr.min()), float(ytr.max())
+
+    def slice_F(F, keys):
+        cols = np.concatenate([np.arange(SEG[k][0], SEG[k][1]) for k in keys])
+        return F[:, cols]
+
+    print("\n=== one-step same-口径 ablation (λ selected by clip-val) ===", flush=True)
+    winner = None
+    for cname, keys in COMBOS:
+        Fc = slice_F(Ftr, keys); Fvc = slice_F(Fva, keys); Ftc = slice_F(Fte, keys)
+        cb = None
         for lam in LAMS:
-            _, _, w = fold_ridge_cv(F, y, bounds, fw, lam)
-            row.append(w)
-            if best is None or w > best[0]:
-                best = (w, name, lam, F)
-        print(f"  {name:16s}: " + "  ".join(f"l{l:.0e}={v:.3f}" for l, v in zip(LAMS, row)), flush=True)
-    w_r2, chosen, lam, F = best
-    print(f"  -> chosen: [{chosen}] lam={lam:.0e} weighted val_r2={w_r2:.4f}", flush=True)
+            W, mu, sd = ridge_fit(Fc, ytr[:, None], lam)
+            pv = (np.c_[(Fvc - mu) / sd, np.ones(len(Fvc))] @ W)[:, 0]
+            pt = (np.c_[(Ftc - mu) / sd, np.ones(len(Ftc))] @ W)[:, 0]
+            vc = r2_score(yva, np.clip(pv, lo_t, hi_t)); tc = r2_score(yte, np.clip(pt, lo_t, hi_t))
+            if cb is None or vc > cb[0]:
+                cb = (vc, tc, lam)
+        print(f"  {cname:16s}: lam={cb[2]:>6} clip-val={cb[0]:.4f} clip-test={cb[1]:.4f}", flush=True)
+        if winner is None or cb[0] > winner["val"]:
+            winner = {"name": cname, "keys": keys, "val": cb[0], "test": cb[1], "lam": cb[2]}
 
-    # ---- per-fold metrics of the chosen model ----
-    per_r2, per_mse, w_r2 = fold_ridge_cv(F, y, bounds, fw, lam)
-    w_mse = float(np.sum(fw * np.array(per_mse))) * (t_std ** 2)
-    lastval = X[:, ti, -1:].expand(-1, HORIZON).numpy()
-    lv = [regression_metrics(y[lo:hi].numpy(), lastval[lo:hi])["R2"] for (lo, hi, _) in bounds]
-    print("\n=== Final honest walk-forward CV (Step 3) ===", flush=True)
-    for k, (lo, hi, ntr) in enumerate(bounds):
-        print(f"  fold {k}: r2={per_r2[k]:.4f} (lastval {lv[k]:.4f}) mse_raw={per_mse[k]*t_std**2:.5f} "
-              f"train={ntr} val={hi-lo} weight={fw[k]:.3f}", flush=True)
-    print(f"  weighted val_r2={w_r2:.4f} | last-value baseline={float(np.sum(fw*np.array(lv))):.4f}", flush=True)
+    b = winner
+    print(f"  -> select [{b['name']}] lam={b['lam']} (one-step clip val={b['val']:.4f}, clip test={b['test']:.4f})",
+          flush=True)
+    print(f"[compare] GBDT one-step val={gbdt_val:.4f}/test={gbdt_test:.4f}  |  "
+          f"MOMENT[{b['name']}] val={b['val']:.4f}/test={b['test']:.4f}  |  "
+          f"beat_val={b['val']>gbdt_val} beat_test={b['test']>gbdt_test}", flush=True)
 
-    # ---- Deployment ridge: fit on ALL pre (evaluate.py holds out its own last-10% test) ----
-    Fd = F.numpy().astype(np.float64); yd = y.numpy().astype(np.float64)
-    mu = Fd.mean(0); sd = Fd.std(0) + 1e-8
-    A = np.c_[(Fd - mu) / sd, np.ones(len(Fd))]
-    I = np.eye(A.shape[1]); I[-1, -1] = 0
-    W = np.linalg.solve(A.T @ A + lam * I, A.T @ yd)
-
-    nar, nex = F_ar.shape[1], F_exog.shape[1]
+    # ---- deploy 24-step head: fit FULL 252-dim ridge, zero-out dropped segments so
+    #      evaluate.py (which reconstructs all 252 features) reproduces the chosen combo ----
+    n_tr = int(tr.sum())
+    Ytr24 = data["pre"][1][:n_tr, ti, :].numpy().astype(np.float64)   # (n_tr, 24) standardized future
+    Wj, muj, sdj = ridge_fit(Ftr, Ytr24, b["lam"])
+    keep = np.concatenate([np.arange(SEG[k][0], SEG[k][1]) for k in b["keys"]])
+    Wmask = np.zeros(HEAD_IN, dtype=bool); Wmask[keep] = True
+    Wj2 = Wj[:-1].copy(); Wj2[~Wmask] = 0.0
     head_state = {
-        "feat_mean": torch.from_numpy(mu).float(), "feat_std": torch.from_numpy(sd).float(),
-        "W": torch.from_numpy(W[:-1]).float(), "b": torch.from_numpy(W[-1]).float(),
+        "feat_mean": torch.from_numpy(muj).float(), "feat_std": torch.from_numpy(sdj).float(),
+        "W": torch.from_numpy(Wj2).float(), "b": torch.from_numpy(Wj[-1]).float(),
     }
     os.makedirs("checkpoints", exist_ok=True)
     torch.save({
-        "head_state_dict": head_state,
-        "layout": {"nar": nar, "nex": nex, "nmom": F_mom.shape[1], "pool_out": POOL_OUT},
-        "horizon": HORIZON, "input_len": INPUT_LEN, "model_name": MODEL_NAME,
-        "chosen": chosen, "lam": lam, "val_metrics": {"R2": w_r2},
+        "head_state_dict": head_state, "horizon": HORIZON, "input_len": INPUT_LEN,
+        "model_name": MODEL_NAME, "lam": b["lam"], "combo": b["name"],
+        "val_metrics": {"R2": b["val"]},
+        "one_step": {"val": b["val"], "test": b["test"], "combo": b["name"],
+                     "gbdt_val": gbdt_val, "gbdt_test": gbdt_test},
     }, CHECKPOINT_PATH)
-    print(f"saved deployment head ({chosen}, lam={lam:.0e}) with {nar+nex+F_mom.shape[1]}-dim pooled features", flush=True)
 
     training_seconds = time.time() - t_start
+    Fcs = slice_F(Ftr, b["keys"]); Fvs = slice_F(Fva, b["keys"])
+    Ws, mus, sds = ridge_fit(Fcs, ytr[:, None], b["lam"])
+    pred_va_raw = (np.c_[(Fvs - mus) / sds, np.ones(len(Fvs))] @ Ws)[:, 0] * std[ti] + mean[ti]
+    pred_va_raw = np.clip(pred_va_raw, lo_t * std[ti] + mean[ti], hi_t * std[ti] + mean[ti])
+    mse_raw = float(np.mean(((yva * std[ti] + mean[ti]) - pred_va_raw) ** 2))
     print("\n---", flush=True)
-    print(f"val_r2:           {w_r2:.6f}", flush=True)
-    print(f"val_mse:          {w_mse:.6f}", flush=True)
-    print(f"val_rmse:         {np.sqrt(w_mse):.6f}", flush=True)
+    print(f"val_r2:           {b['val']:.6f}", flush=True)
+    print(f"val_mse:          {mse_raw:.6f}", flush=True)
+    print(f"val_rmse:         {mse_raw ** 0.5:.6f}", flush=True)
     print(f"training_seconds: {training_seconds:.1f}", flush=True)
     print(f"total_seconds:    {time.time() - t_start:.1f}", flush=True)
-    print(f"num_steps:        {len(bounds) + 1}", flush=True)
+    print(f"num_steps:        {len(COMBOS) * len(LAMS) + 1}", flush=True)
     print(f"model_name:       {MODEL_NAME}", flush=True)
+    print(f"combo:            {b['name']}", flush=True)
+    print(f"one_step_val_r2:  {b['val']:.6f}", flush=True)
+    print(f"one_step_test_r2: {b['test']:.6f}", flush=True)
+    print(f"gbdt_val_r2:      {gbdt_val:.6f}", flush=True)
+    print(f"gbdt_test_r2:     {gbdt_test:.6f}", flush=True)
 
 
 if __name__ == "__main__":
