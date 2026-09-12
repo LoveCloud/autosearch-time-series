@@ -8,6 +8,7 @@ from prepare import (
     CHECKPOINT_PATH,
     HORIZON,
     INPUT_LEN,
+    TIME_BUDGET_SECONDS,
     load_dataset,
     make_loader,
     regression_metrics,
@@ -119,12 +120,81 @@ def get_embeddings(model, data, device):
     return emb
 
 
+def _fold_bounds(data):
+    """Return [(v_lo, v_hi, n_train)] matching prepare's cumulative walk-forward folds."""
+    bounds = []
+    for ftr, fva in data["folds"]:
+        v_lo = len(ftr[0])
+        v_hi = v_lo + len(fva[0])
+        bounds.append((v_lo, v_hi, v_lo))
+    return bounds
+
+
+def _new_head(in_features):
+    return NonLinearHead(in_features, HORIZON, N_CHANNELS)
+
+
+def fit_one_fold(X_flat, y_std, bounds, k, head, t_start, fold_time_frac, seed):
+    """Train `head` using ONLY fold-k train rows [0:v_lo); validate ONLY on [v_lo:v_hi).
+
+    Feature standardization (X_mean/X_std) is estimated from the fold-train slice only
+    and applied to the fold-val slice -- no transductive statistics leak.
+    """
+    v_lo, v_hi, n_tr = bounds[k]
+    set_seed(seed)  # identical fresh init for every fold -> no cross-fold inheritance
+
+    Xtr = X_flat[:v_lo]
+    mu = Xtr.mean(dim=0, keepdim=True)
+    sd = Xtr.std(dim=0, keepdim=True).clamp_min(1e-6)
+    Xtr_n = (Xtr - mu) / sd
+    Xva_n = (X_flat[v_lo:v_hi] - mu) / sd
+    ytr = y_std[:v_lo]
+    yva = y_std[v_lo:v_hi]
+
+    optimizer = torch.optim.AdamW(head.parameters(), lr=LEARNING_RATE, weight_decay=0.01)
+    deadline = t_start + TIME_BUDGET_SECONDS * 0.9 * fold_time_frac
+
+    best_r2, best_state, best_mse, best_rmse = float("-inf"), None, float("nan"), float("nan")
+    patience, steps, epoch = 0, 0, 0
+    while epoch < NUM_EPOCHS:
+        epoch += 1
+        head.train()
+        perm = torch.randperm(n_tr)
+        run_loss, nb = 0.0, 0
+        for i in range(0, n_tr, BATCH_SIZE):
+            idx = perm[i:i + BATCH_SIZE]
+            bx, by = Xtr_n[idx], ytr[idx]
+            optimizer.zero_grad()
+            pred = head.net(bx)
+            loss = torch.nn.functional.mse_loss(pred, by)
+            loss.backward()
+            optimizer.step()
+            run_loss += loss.item(); nb += 1; steps += 1
+        head.eval()
+        with torch.no_grad():
+            metrics = regression_metrics(yva.numpy(), head.net(Xva_n).numpy())
+        r2 = metrics["R2"]
+        print(f"  [fold {k}] epoch {epoch} loss={run_loss/max(nb,1):.4f} "
+              f"val_r2={r2:.4f} (train_n={n_tr} val_n={v_hi - v_lo})", flush=True)
+        if r2 > best_r2:
+            best_r2, best_mse, best_rmse = r2, metrics["MSE"], metrics["RMSE"]
+            best_state = {kk: vv.detach().cpu().clone() for kk, vv in head.state_dict().items()}
+            patience = 0
+        else:
+            patience += 1
+        if patience >= EARLY_STOP_PATIENCE or time.time() > deadline:
+            print(f"  [fold {k}] stop (epoch {epoch}, steps {steps})", flush=True)
+            break
+    del Xtr_n, Xva_n
+    return {"r2": best_r2, "mse": best_mse, "rmse": best_rmse,
+            "state": best_state, "steps": steps}
+
+
 def main():
     t_start = time.time()
     set_seed(SEED)
     device = torch.device("cpu")
 
-    # 加载数据
     data = load_dataset()
     target_idx = data["target_idx"]
     n_pre = len(data["pre"][0])
@@ -132,127 +202,68 @@ def main():
           f"pre={n_pre} test={len(data['test'][0])} folds={len(data['folds'])}", flush=True)
     save_scaler(data["mean"], data["std"], data["feature_cols"], target_idx, data["split_info"])
 
-    # 创建模型（加载 MOMENT encoder）
     model = create_model().to(device)
     print(f"Model created: {sum(p.numel() for p in model.parameters() if p.requires_grad)} trainable params", flush=True)
 
-    # 提取 embeddings（冻结 encoder）
     emb = get_embeddings(model, data, device)
-    n_channels, n_patches, d_model = emb.shape[1], emb.shape[2], emb.shape[3]
     horizon = data["pre"][1].shape[2]
-    print(f"Embeddings: {emb.shape}", flush=True)
+    print(f"Embeddings: {tuple(emb.shape)}", flush=True)
 
-    # 准备训练数据
-    y_all = data["pre"][1][:, target_idx, :].numpy()  # (n_pre, horizon)
-    print(f"Training data: X={emb.shape}, y={y_all.shape}", flush=True)
+    # ---- Step 0 smoke test: fold boundaries + feature scale ----
+    bounds = _fold_bounds(data)
+    print(f"[smoke] pre={n_pre} fold_bounds={bounds} weights={[round(w,4) for w in data['fold_weights']]}", flush=True)
+    assert n_pre == 554, f"expected 554 pre windows, got {n_pre}"
+    assert bounds == [(278, 370, 278), (370, 462, 370), (462, 554, 462)], f"unexpected fold bounds {bounds}"
+    assert horizon == HORIZON == 24
 
-    # 划分训练/验证集（用 3 折交叉验证的 fold 边界）
-    fold_bounds = []
-    for ftr, fva in data["folds"]:
-        fold_bounds.append((len(ftr[0]), len(ftr[0]) + len(fva[0])))
+    # ---- Data tensors (features = flat frozen-embedding; architecture UNCHANGED for Step 1) ----
+    X_flat = emb.reshape(n_pre, -1).float()          # (554, 933888)
+    y_std = data["pre"][1][:, target_idx, :].float()  # (554, 24) standardized target
+    t_mean, t_std = float(data["mean"][target_idx]), float(data["std"][target_idx])
+    print(f"[leakfix] per-fold isolated training; X_flat={tuple(X_flat.shape)} "
+          f"in_features={X_flat.shape[1]}", flush=True)
 
-    # 展平 embeddings 作为特征
-    X_flat = emb.reshape(n_pre, -1).numpy()  # (n_pre, n_channels * n_patches * d_model)
-    print(f"Flattened features: {X_flat.shape}", flush=True)
+    # ---- Step 1: honest walk-forward CV, one fresh head + fold-local scaler per fold, pure MSE ----
+    fw = np.array(data["fold_weights"], dtype=float); fw = fw / fw.sum()
+    fold_res, total_steps = [], 0
+    n_folds = len(bounds)
+    for k in range(n_folds):
+        head = _new_head(X_flat.shape[1])
+        # cumulative even slice of the 90%-budget across folds (k=0 -> first third, ...)
+        frac = (k + 1) / n_folds
+        r = fit_one_fold(X_flat, y_std, bounds, k, head, t_start, frac, seed=SEED + k)
+        fold_res.append(r); total_steps += r["steps"]
+        del head
 
-    # 标准化特征
-    X_mean = X_flat.mean(axis=0, keepdims=True)
-    X_std = X_flat.std(axis=0, keepdims=True) + 1e-8
-    X_norm = (X_flat - X_mean) / X_std
+    w_r2 = float(np.sum(fw * np.array([r["r2"] for r in fold_res])))
+    # R2 is affine-invariant; convert standardized MSE/RMSE back to raw physical units
+    w_mse = float(np.sum(fw * np.array([r["mse"] for r in fold_res]))) * (t_std ** 2)
+    print("\n=== Honest walk-forward CV (Step 1: leakage fixed) ===", flush=True)
+    for k, r in enumerate(fold_res):
+        print(f"  fold {k}: r2={r['r2']:.4f} mse_raw={r['mse'] * t_std ** 2:.5f} "
+              f"rmse_raw={np.sqrt(r['mse']) * t_std:.5f} steps={r['steps']} weight={fw[k]:.3f}", flush=True)
+    print(f"  weighted val_r2 = {w_r2:.4f}", flush=True)
 
-    # 转换为 PyTorch tensors
-    X_tensor = torch.from_numpy(X_norm).float()
-    y_tensor = torch.from_numpy(y_all).float()
+    # ---- Deploy head: retrain on ALL pre (leak-free w.r.t. folds is impossible for deploy; this
+    #      is only used by evaluate.py which does its own last-10% holdout) ----
+    best = max(range(len(fold_res)), key=lambda i: fold_res[i]["r2"])
+    deploy_state = fold_res[best]["state"]  # Step-1 placeholder: keep best fold head
 
-    # 抗滞后损失函数
-    criterion = AntiLagLoss(
-        mse_weight=1.0,
-        trend_weight=2.0,
-        timing_weight=1.5,
-        smooth_penalty=0.3,
-        max_shift=3,
-    )
-
-    # 训练 head（用梯度下降）
-    best_val_r2 = float("-inf")
-    best_head_state = None
-    patience_counter = 0
-
-    print("\n=== 开始训练 Head (AntiLagLoss) ===", flush=True)
-    for epoch in range(NUM_EPOCHS):
-        model.head.train()
-        optimizer = torch.optim.AdamW(model.head.parameters(), lr=LEARNING_RATE, weight_decay=0.01)
-
-        # 训练（用所有数据）
-        total_loss = 0
-        n_batches = 0
-
-        for i in range(0, n_pre, BATCH_SIZE):
-            batch_X = X_tensor[i:i+BATCH_SIZE].to(device)
-            batch_y = y_tensor[i:i+BATCH_SIZE].to(device)
-
-            optimizer.zero_grad()
-            pred = model.head.net(batch_X)
-            loss, _ = criterion(pred, batch_y)
-            loss.backward()
-            optimizer.step()
-
-            total_loss += loss.item()
-            n_batches += 1
-
-        avg_loss = total_loss / n_batches
-
-        # 验证（用 3 折交叉验证）
-        model.head.eval()
-        val_r2s = []
-        for v_lo, v_hi in fold_bounds:
-            with torch.no_grad():
-                X_val = X_tensor[v_lo:v_hi].to(device)
-                y_val = y_tensor[v_lo:v_hi].to(device)
-                pred = model.head.net(X_val)
-                metrics = regression_metrics(y_val.numpy(), pred.numpy())
-                val_r2s.append(metrics["R2"])
-
-        # 加权平均 R²
-        fw = np.array(data["fold_weights"], dtype=float)
-        fw = fw / fw.sum()
-        mean_val_r2 = float(np.sum(fw * np.array(val_r2s)))
-
-        print(f"Epoch {epoch+1}/{NUM_EPOCHS} loss={avg_loss:.4f} val_r2={mean_val_r2:.4f} "
-              f"folds={['%.4f' % r for r in val_r2s]}", flush=True)
-
-        # 早停
-        if mean_val_r2 > best_val_r2:
-            best_val_r2 = mean_val_r2
-            best_head_state = {k: v.cpu().clone() for k, v in model.head.state_dict().items()}
-            patience_counter = 0
-        else:
-            patience_counter += 1
-            if patience_counter >= EARLY_STOP_PATIENCE:
-                print(f"Early stopping at epoch {epoch+1}", flush=True)
-                break
-
-    # 加载最佳 head
-    if best_head_state is not None:
-        model.head.load_state_dict(best_head_state)
-        print(f"Loaded best head with val_r2={best_val_r2:.4f}", flush=True)
-
-    # 保存模型
     os.makedirs("checkpoints", exist_ok=True)
     torch.save({
-        "head_state_dict": {k: v.cpu() for k, v in model.head.state_dict().items()},
-        "horizon": HORIZON,
-        "input_len": INPUT_LEN,
-        "model_name": MODEL_NAME,
-        "val_metrics": {"R2": best_val_r2},
+        "head_state_dict": deploy_state,
+        "horizon": HORIZON, "input_len": INPUT_LEN, "model_name": MODEL_NAME,
+        "val_metrics": {"R2": w_r2},
     }, CHECKPOINT_PATH)
 
-    # 最终评估
     training_seconds = time.time() - t_start
-    print("\n=== 训练完成 ===", flush=True)
-    print(f"val_r2:           {best_val_r2:.6f}", flush=True)
+    print("\n---", flush=True)
+    print(f"val_r2:           {w_r2:.6f}", flush=True)
+    print(f"val_mse:          {w_mse:.6f}", flush=True)
+    print(f"val_rmse:         {np.sqrt(w_mse):.6f}", flush=True)
     print(f"training_seconds: {training_seconds:.1f}", flush=True)
     print(f"total_seconds:    {time.time() - t_start:.1f}", flush=True)
+    print(f"num_steps:        {total_steps}", flush=True)
     print(f"model_name:       {MODEL_NAME}", flush=True)
 
 
